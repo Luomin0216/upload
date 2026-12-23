@@ -122,3 +122,54 @@ class WorkbenchTest(unittest.TestCase):
             run.assert_not_called()
             detail=self.client.get("/workbench/api/tasks/"+task).json()
             self.assertIn("未能完整读取",detail["messages"][-1]["body"])
+
+    def test_skill_persistence(self):
+        import installed_skills
+        from skill_profiles import snapshot_profile
+        raw=Path("examples/issue-brief/SKILL.md").read_text()
+        with patch.object(installed_skills,"download",return_value=raw) as download:
+            preview=self.send("skill_preview",text="https://github.com/org/repo/tree/main/example").json()
+            self.assertFalse(installed_skills.active(self.db,self.p,"alice"))
+            download.return_value="changed"
+            self.assertEqual(self.send("skill_install",text=preview["token"]).status_code,202)
+            self.assertEqual(download.call_count,1)
+            self.assertEqual(self.send("skill_install",text=preview["token"]).status_code,409)
+        db=DB(self.db.path)
+        installed_skills.setup(db)
+        extras=installed_skills.active(db,self.p,"alice")
+        self.assertEqual(extras,[("issue-brief",preview["content"].encode())])
+        self.assertFalse(installed_skills.active(db,self.p,"bob"))
+        self.assertFalse(installed_skills.active(db,"demo/other","alice"))
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest=snapshot_profile("consult",Path(tmp)/"skills",extras=extras)
+            self.assertIn("issue-brief",manifest["names"])
+            self.assertNotIn("issue-brief",snapshot_profile("fix",Path(tmp)/"other")["names"])
+        with patch.object(self.flow.runner,"execute",wraps=self.flow.runner.execute) as run:
+            self.send(text="新会话")
+            self.run_next()
+            self.assertEqual(run.call_args.kwargs["private_skills"],extras)
+        for op,enabled in (("disable",False),("enable",True),("remove",False)):
+            self.assertEqual(self.send("skill_"+op,text="issue-brief").status_code,202)
+            self.assertEqual(bool(installed_skills.active(db,self.p,"alice")),enabled)
+
+    def test_skill_security(self):
+        import installed_skills
+        with patch.object(installed_skills,"download") as get:
+            with patch.dict(os.environ,{"APPROVER_USERS":"","TRIGGER_USERS":"alice"}):
+                self.assertEqual(self.send("skill_preview",text="https://github.com/x/y").status_code,403)
+            get.assert_not_called()
+        for url in ("http://localhost/","https://github.com@localhost/test","https://github.com/x/y/tree/../main",
+                    "https://raw.githubusercontent.com/x/y/main/run.py","https://github.com/x/y?key=secret"):
+            self.assertEqual(self.send("skill_preview",text=url).status_code,400)
+        for name,body in (("issue-answer","override"),("bad","!`cmd`"),("../escape","unsafe")):
+            with patch.object(installed_skills,"download",return_value=f"---\nname: {name}\ndescription: demo\n---\n{body}"):
+                self.assertIn(self.send("skill_preview",text="https://github.com/x/y").status_code,[400,409])
+        self.assertEqual(self.send("skill_install",text="unknown").status_code,409)
+        self.assertIsNone(self.db.claim())
+
+    def test_skill_sources(self):
+        from installed_skills import source_url
+        raw="https://raw.githubusercontent.com/org/repo/main/example/SKILL.md"
+        for link in (raw,"https://github.com/org/repo/tree/main/example/",
+                     "https://github.com/org/repo/blob/main/example/SKILL.md"):
+            self.assertEqual(source_url(link),raw)

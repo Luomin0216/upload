@@ -359,7 +359,7 @@ def run_agent_container(docker, name):
 
 class AgentRunner:
     def __init__(self,mock): self.mock=mock
-    def execute(self,p,mode,context,base_sha=None,issue=None,authorize_write=None,reader=None):
+    def execute(self,p,mode,context,base_sha=None,issue=None,authorize_write=None,reader=None,private_skills=()):
         if self.mock:
             if mode=="consult": return {"outcome":"answer","reply":"【MOCK】已分析示例项目，建议参考 README；可继续 @ai-bot 追问。","base_sha":"mock"}
             if mode=="plan":
@@ -382,7 +382,9 @@ class AgentRunner:
             skill_mount = root / "skills"
             if skills_enabled == "1":
                 try:
-                    profile = snapshot_profile(mode, skill_mount)
+                    if private_skills and not str(issue).startswith("w-"):
+                        raise GatewayError("Private skills require a private consultation")
+                    profile = snapshot_profile(mode, skill_mount, extras=private_skills)
                 except SkillProfileError as ex:
                     raise GatewayError(str(ex)) from None
                 logger.info("Issue %s#%s phase=skills_selected mode=%s skills=%s profile_sha=%s",

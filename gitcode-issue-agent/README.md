@@ -251,7 +251,7 @@ printf 'FROM gitcode-issue-agent-runner:local\nCOPY runner.py /opt/runner.py\n' 
 - 单项目、单操作员。服务器管理员核实账号归属并绑定本地密钥，尚未接入 GitCode OAuth 或企业 SSO。持有密钥即可以绑定账号操作。读取权限最多缓存 30 秒，提交及执行时重新鉴权。建议在已完成非成员反向验证的 AUTH_MODE=project 下使用。
 - 选择独立咨询可直接询问仓库代码并多轮追问，数据存入本机 SQLite，内容仍会发送给配置的模型服务，不创建或评论 GitCode Issue。
 - 选择 Issue 追问或制定修复方案时填写已有 Issue 编号。也可从任务列表接续 Hook 触发的任务。工作台补充内容进入模型上下文，机器人回复会写回 GitCode，请勿输入私密信息。审批时核对方案和方案 ID，确认后允许创建分支和草稿 PR。PR 差异、CI 和合入在 GitCode 查看与操作。
-- 执行记录仅保留预定义的阶段名和时间，页面约每 3.5 秒刷新。Agent、Skills 和项目空间为只读配置页。修改由服务器管理员通过 .env 与 skills.json 执行。尚未提供通用多 Agent 管理、跨项目切换或工作台内独立代码写入。
+- 执行记录仅保留预定义的阶段名和时间，页面约每 3.5 秒刷新。Agent、内置 Skills 和项目空间为只读配置。个人 Skills 支持安装、停用和卸载。尚未提供通用多 Agent 管理、跨项目切换或工作台内独立代码写入。
 - 因失败中断时先核对 agent.log 和远端分支、PR 状态，避免重复推送。服务以单进程方式运行，SQLite 和日志目录须限制宿主机访问权限。
 
 ### 可选的公网 HTTPS 访问
@@ -276,3 +276,11 @@ printf 'FROM gitcode-issue-agent-runner:local\nCOPY runner.py /opt/runner.py\n' 
 仅为独立咨询临时挂载 /opt/forge，使用任务独立的 FIFO 和结果文件。网关在每次调用前复核操作员权限，使用已有 GitCode CLI 请求固定仓库的 GET 接口。支持 issues、issue、comments、related、prs、pr、files、commits。不允许指定任意 URL、CLI 参数或写入。每轮最多 10 次，列表每页最多返回 10 条，补丁和长文本有截断。模型可能需要多轮查询，结果不代表全仓完整审计。平台内容进入模型服务。原来的创建 PR 和审批流程继续单独运行。
 
 部署前使用 .venv/bin/python smoke_read_tools.py 实测当前机器的 Docker 挂载、CLI 权限、Issue 列表、PR 列表和提交列表。不会调用模型或写入 GitCode。重启 8005 即可启用，无需重建镜像。若运行时限制 FIFO 或影响咨询，可在 .env 设置 WORKBENCH_READ_TOOLS=0 后重启网关，回退到只按明确编号预取 Issue 的模式。
+
+### 从聊天安装并持久化 Skill
+
+工作台操作员需要拥有批准修复的权限。首页或独立咨询输入「帮我安装这个 Skill https://github.com/Luomin0216/upload/tree/main/gitcode-issue-agent/examples/issue-brief」，也可在 Skills 页面输入公开 GitHub 目录、blob 文件或 raw.githubusercontent.com 的 SKILL.md 链接。检查规范化后的完整文本、来源与摘要，点击安装并启用。十分钟内有效，安装不会再次下载。重复名称更新前需要确认，不允许覆盖内置名称。
+
+新建独立咨询或在原咨询中继续发问，网关按当前项目和绑定操作员读取 SQLite 中启用的技能，生成新的只读快照，SDK 确认加载后在任务详情显示技能名。无需重建镜像或每次重启。停用保留文本，卸载删除已安装副本。历史对话和已启动任务不受变更影响。备份 DATA_DIR 下的 state.db 以保留安装记录。GitCode Hook、公开回复和修复审批继续使用原内置配置。
+
+仅支持 UTF-8 单文件文本，name 为小写英文、数字及中划线，description 为单行。仅保留 name、description 和正文。不会下载其他文件、脚本、依赖或动态执行安装命令。单个文件上限 16 KiB，含内置的咨询配置合计最多 8 个、48 KiB。外部指令会影响具有终端能力的模型，请审核全文并仅使用可信来源。宿主需要能够直连 raw.githubusercontent.com。关闭 SKILLS_ENABLED 会同时关闭外部技能加载。

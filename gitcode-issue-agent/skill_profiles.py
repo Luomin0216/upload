@@ -63,9 +63,21 @@ def read_profile(mode, deployment=DEPLOYMENT):
         raise SkillProfileError("Cannot load Skill profile; inspect skills.json and selected SKILL.md files (" + type(exc).__name__ + ")") from None
 
 
-def snapshot_profile(mode, dest, deployment=DEPLOYMENT):
+def snapshot_profile(mode, dest, deployment=DEPLOYMENT, extras=()):
     """Copy only the selected, approved textual skills into a per-job read-only mount."""
     profile, files = read_profile(mode, deployment)
+    if extras:
+        files.extend(extras)
+        names=[name for name,_ in files]
+        if (mode!="consult" or len(names)>8 or len(set(names))!=len(names)
+                or sum(len(data) for _,data in files)>MAX_PROFILE_BYTES):
+            raise SkillProfileError("Private skill profile conflict or size limit exceeded")
+        digest=hashlib.sha256()
+        for name,data in files:
+            if not NAME.fullmatch(name) or len(name)>64 or not 0<len(data)<=MAX_SKILL_BYTES or b"!`" in data:
+                raise SkillProfileError("Invalid private skill")
+            digest.update(name.encode()+b"\0"+data+b"\0")
+        profile=dict(mode=mode,names=names,sha256=digest.hexdigest())
     dest = Path(dest)
     try:
         dest.mkdir(mode=0o755)

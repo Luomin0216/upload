@@ -1,5 +1,6 @@
 """Single-operator workbench for the existing single-project worker."""
 import hmac
+import installed_skills
 import json
 import re
 import logging
@@ -20,7 +21,7 @@ PREFIX = "/workbench"
 
 class Action(BaseModel):
     task: str = Field(default="", max_length=40)
-    action: str = Field(pattern="^(ask|plan|approve)$")
+    action: str = Field(pattern="^(ask|plan|approve|skill_preview|skill_install|skill_disable|skill_enable|skill_remove)$")
     text: str = Field(default="", max_length=3500)
     plan: str = Field(default="", max_length=12)
     nonce: str = Field(pattern="^[a-f0-9-]{16,64}$")
@@ -113,6 +114,8 @@ def install(app, db, flow, mock):
     if not actor_valid(actor) or actor == env("BOT_LOGIN","ai-bot") or not re.fullmatch("[0-9a-f]{64}",digest):
         return
 
+    installed_skills.setup(db)
+
     @app.middleware("http")
     async def protect(request: Request, call_next):
         if request.url.path.startswith(PREFIX):
@@ -173,7 +176,7 @@ def install(app, db, flow, mock):
                     (project,project,env("BOT_LOGIN","ai-bot"))):
                 if r["issue"] in tasks:
                     tasks[r["issue"]]["state"]=r["state"]
-        return dict(actor=actor,role=lease[1],auth=auth_mode(),project=project,
+        return dict(installed=installed_skills.listing(db,project,actor),actor=actor,role=lease[1],auth=auth_mode(),project=project,
                     branch=env("BASE_BRANCH","main"),mock=mock,bot=env("BOT_LOGIN","ai-bot"),
                     model=env("LLM_MODEL","Mock").split("/")[-1].split("?")[0][:80],
                     skills={m:read_profile(m)[0]["names"] for m in ("consult","plan","fix")} if env("SKILLS_ENABLED","1")=="1" else {},
@@ -198,6 +201,11 @@ def install(app, db, flow, mock):
 
     @app.post(PREFIX+"/api/actions",status_code=202)
     def submit(a:Action):
+        if a.action.startswith("skill_"):
+            check("fix")
+            if env("SKILLS_ENABLED","1")!="1" and a.action not in ("skill_disable","skill_remove"):
+                raise HTTPException(409,"服务器已关闭 Skills")
+            return installed_skills.manage(db,project,actor,a.action,a.text.strip())
         i=a.task or "w-"+sha(actor+a.nonce)[:24]
         private=i.startswith("w-")
         if not re.fullmatch(r"[1-9][0-9]{0,15}|w-[0-9a-f]{24}",i):
@@ -282,6 +290,9 @@ def private_task(db,flow,event):
         reader=Reader(flow.api,p,env("BASE_BRANCH","main"),
                       lambda:flow.actor_decision(p,actor,"consult")[0],report)
         context["project"]=p
-    result=flow.runner.execute(p,"consult",context,issue=i,reader=reader)
+    extras=installed_skills.active(db,p,actor) if env("SKILLS_ENABLED","1")=="1" else []
+    result=flow.runner.execute(p,"consult",context,issue=i,reader=reader,private_skills=extras)
+    if extras and result.get("loaded_skills"):
+        db.record(p,i,"Skills","本轮已加载："+"、".join(result["loaded_skills"]))
     db.record(p,i,"Agent",result["reply"])
     db.save(p,i,state="needs_info" if result.get("outcome")=="clarify" else "answered")
