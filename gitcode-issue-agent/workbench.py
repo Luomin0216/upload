@@ -273,6 +273,15 @@ def private_task(db,flow,event):
         context.update(title=label,body=source["body"],comments=source["comments"],
                        project=p,issue_number=number,issue_state=source["state"],workspace_history=history,
                        latest="请以本轮读取的 Issue 原文、评论与当前仓库为依据，区分历史回复与可验证事实。用户请求："+event["text"])
-    result=flow.runner.execute(p,"consult",context,issue=i)
+    reader=None
+    if env("WORKBENCH_READ_TOOLS","1")=="1" and not flow.api.mock:
+        from gitcode_tools import Reader
+        def report(message):
+            logging.getLogger("uvicorn.error").info("Workbench task=%s phase=gitcode_read %s",i,message)
+            db.record(p,i,"GitCode",message)
+        reader=Reader(flow.api,p,env("BASE_BRANCH","main"),
+                      lambda:flow.actor_decision(p,actor,"consult")[0],report)
+        context["project"]=p
+    result=flow.runner.execute(p,"consult",context,issue=i,reader=reader)
     db.record(p,i,"Agent",result["reply"])
     db.save(p,i,state="needs_info" if result.get("outcome")=="clarify" else "answered")

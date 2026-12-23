@@ -359,7 +359,7 @@ def run_agent_container(docker, name):
 
 class AgentRunner:
     def __init__(self,mock): self.mock=mock
-    def execute(self,p,mode,context,base_sha=None,issue=None,authorize_write=None):
+    def execute(self,p,mode,context,base_sha=None,issue=None,authorize_write=None,reader=None):
         if self.mock:
             if mode=="consult": return {"outcome":"answer","reply":"【MOCK】已分析示例项目，建议参考 README；可继续 @ai-bot 追问。","base_sha":"mock"}
             if mode=="plan":
@@ -395,6 +395,11 @@ class AgentRunner:
             logger.info("Issue %s#%s phase=repository_ready", p, issue)
             if base_sha and actual!=base_sha: return {"outcome":"blocked","reply":"目标分支已更新，请重新生成并确认方案。","base_sha":actual}
             bundle=root/"source.tar"; bundle.write_bytes(run_git(repo,"archive","--format=tar","HEAD"))
+            if reader is not None:
+                from gitcode_tools import GUIDE
+                if mode!="consult" or not str(issue).startswith("w-"):
+                    raise GatewayError("GitCode read tools require a private consultation")
+                context={**context,"gitcode_read_tools":GUIDE}
             req=root/"request.json"; req.write_text(json.dumps({"mode":mode,**context,"skill_profile":profile},ensure_ascii=False))
             for f in [bundle,req]: f.chmod(0o644)
             name="issue-agent-"+uuid.uuid4().hex[:12]
@@ -404,7 +409,13 @@ class AgentRunner:
             for k in ["LLM_MODEL","LLM_API_KEY","LLM_BASE_URL"]: docker.extend(["-e",k])
             docker.append(env("AGENT_IMAGE","gitcode-issue-agent-runner:local"))
             logger.info("Issue %s#%s phase=agent_running container=%s", p, issue, name)
-            raw = run_agent_container(docker, name)
+            if reader is None:
+                raw = run_agent_container(docker, name)
+            else:
+                from gitcode_tools import broker
+                with broker(root,reader) as folder:
+                    docker[-1:-1]=["--mount",f"type=bind,src={folder},dst=/opt/forge,readonly"]
+                    raw=run_agent_container(docker,name)
             lines = [x for x in raw.splitlines() if x.startswith(b"ISSUE_AGENT_RESULT=")]
             if not lines:
                 raise GatewayError("Agent returned no structured result; " + save_agent_diagnostic(name, raw))
