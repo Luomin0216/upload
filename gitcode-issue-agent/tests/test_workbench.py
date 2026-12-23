@@ -59,7 +59,7 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(self.client.get("/workbench/api/state").json()["tasks"][0]["state"],"answered")
 
     def test_approve(self):
-        self.assertEqual(self.send("plan","2").status_code,202)
+        self.assertEqual(self.send("plan","2",publish=True).status_code,202)
         self.run_next()
         plan=self.db.job(self.p,"2")["plan_id"]
         self.assertEqual(self.send("approve","2",plan="stale").status_code,409)
@@ -81,6 +81,9 @@ class WorkbenchTest(unittest.TestCase):
         self.flow.process(dict(project=self.p,actor="bob",kind="open",issue="2",labels=["bug"]))
         self.assertEqual(self.client.get("/workbench/api/state").json()["tasks"][0]["state"],"needs_info")
         self.assertEqual(self.send("ask","2").status_code,202)
+        self.run_next()
+        self.assertEqual(self.db.job(self.p,"2")["state"],"needs_info")
+        self.assertEqual(self.send("plan","2",publish=True).status_code,202)
         self.run_next()
         self.assertTrue(self.client.get("/workbench/api/tasks/2").json()["plan_id"])
 
@@ -204,7 +207,63 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(self.send("ask",text="private",publish=True).status_code,400)
         with patch.object(self.flow.api,"issue",return_value={"title":"closed","state":"closed"}):
             self.assertEqual(self.send("repair_preview","13").status_code,409)
-        self.send("plan","13",text="不公开原文")
-        self.run_next()
-        self.assertEqual(len(self.db.status()["outbox"]),1)
+        self.assertEqual(self.send("plan","13",text="不公开原文").status_code,400)
+        self.assertIsNone(self.db.claim())
+        self.assertEqual(len(self.db.status()["outbox"]),0)
         self.assertNotIn("不公开原文",str(self.db.status()["outbox"]))
+
+    def test_one_conversation_and_plan_versions(self):
+        chat=self.send(text="咨询 #13").json()["task"]
+        self.run_next()
+        self.assertEqual(self.send("repair_preview",text="请修复 #13，参考 PR #8").json()["issue"],"13")
+        self.assertEqual(self.send("plan","13",text="范围一",chat=chat,publish=True).status_code,202)
+        self.run_next()
+        first=self.db.job(self.p,"13")["plan_id"]
+        before=self.db.status()["outbox"]
+        self.assertEqual(self.send("ask","13",text="私密追问，参考 PR #8").json()["task"],chat)
+        with patch.object(self.flow.runner,"execute",wraps=self.flow.runner.execute) as execute:
+            self.run_next()
+            self.assertEqual(execute.call_args.args[2]["repair_task"]["plan_id"],first)
+        self.assertEqual(self.db.status()["outbox"],before)
+        self.assertEqual(self.send("plan","14",chat=chat,publish=True).status_code,409)
+        self.assertEqual(self.send("plan","13",text="范围二",publish=True,plan=first).status_code,202)
+        self.run_next()
+        versions=self.client.get("/workbench/api/tasks/13").json()["versions"]
+        self.assertEqual(len(versions),2)
+        self.assertEqual(versions[1]["plan_id"],first)
+        self.assertEqual(self.send("approve","13",plan=first).status_code,409)
+        self.assertNotIn("私密追问",str(self.db.status()["outbox"]))
+        self.assertEqual(self.send(text="重新分析 #13").json()["task"],chat)
+
+    def test_revise_existing_pr(self):
+        with patch.object(self.flow.api,"create_pr",wraps=self.flow.api.create_pr) as create:
+            plan=""
+            for text in ("修复","补充测试"):
+                self.assertEqual(self.send("plan","2",text=text,publish=True,plan=plan).status_code,202)
+                self.run_next()
+                job=self.db.job(self.p,"2")
+                self.assertEqual(job["state"],"waiting_approval")
+                plan=job["plan_id"]
+                self.assertEqual(self.send("approve","2",plan=plan).status_code,202)
+                self.run_next()
+                self.assertEqual(self.db.job(self.p,"2")["state"],"waiting_merge")
+                self.assertEqual(self.send("ask","2",text="这个 PR 做了什么").status_code,202)
+                self.run_next()
+                self.assertEqual(self.db.job(self.p,"2")["pr"],"128")
+            create.assert_called_once()
+            self.assertIn("已更新 PR",self.db.status()["outbox"][-1]["body"])
+        with self.db.conn() as c:
+            c.execute("DELETE FROM bot_heads")
+        self.assertEqual(self.send("repair_preview","2").status_code,409)
+
+    def test_verify_original_pr(self):
+        api=GitCode(self.db,False)
+        head="a"*40
+        pr=dict(state="open",head=dict(ref="ai/issue-2",repo=dict(full_name=self.p),sha=head),
+                base=dict(ref="main",repo=dict(full_name=self.p)))
+        with patch.dict(os.environ,BASE_BRANCH="main"),patch.object(api,"call",return_value=pr):
+            api.verify_pr(self.p,"2","128",head)
+            for obj,key,value in ((pr,"state","closed"),(pr["head"],"sha","b"*40),
+                                  (pr["head"],"ref","other"),(pr["base"]["repo"],"full_name","other/repo")):
+                with patch.dict(obj,{key:value}),self.assertRaises(GatewayError):
+                    api.verify_pr(self.p,"2","128",head)

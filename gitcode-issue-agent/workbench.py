@@ -23,6 +23,7 @@ class Action(BaseModel):
     task: str = Field(default="", max_length=40)
     action: str = Field(pattern="^(ask|plan|approve|repair_preview|skill_preview|skill_install|skill_disable|skill_enable|skill_remove)$")
     text: str = Field(default="", max_length=3500)
+    chat: str = Field(default="",pattern="^(w-[a-f0-9]{24})?$")
     publish: bool = False
     plan: str = Field(default="", max_length=12)
     nonce: str = Field(pattern="^[a-f0-9-]{16,64}$")
@@ -116,6 +117,17 @@ def install(app, db, flow, mock):
         return
 
     installed_skills.setup(db)
+    # Keep old threads separate. Resume only the latest thread for each Issue.
+    with db.conn() as c:
+        c.execute("""INSERT OR IGNORE INTO wb_links(project,owner,number,chat)
+            SELECT m.project,m.owner,json_extract(e.payload,'$.reference'),m.issue
+            FROM wb_meta m JOIN events e ON e.rowid=(
+                SELECT max(rowid) FROM events WHERE state='done'
+                AND json_extract(payload,'$.project')=m.project
+                AND json_extract(payload,'$.issue')=m.issue
+                AND json_extract(payload,'$.actor')=m.owner)
+            WHERE m.project=? AND m.owner=? AND m.issue LIKE 'w-%'
+            AND json_extract(e.payload,'$.reference') IS NOT NULL ORDER BY m.updated DESC""",(project,actor))
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
@@ -176,7 +188,18 @@ def install(app, db, flow, mock):
                     AND json_extract(payload,'$.actor') != ? GROUP BY json_extract(payload,'$.issue'))""",
                     (project,project,env("BOT_LOGIN","ai-bot"))):
                 if r["issue"] in tasks:
-                    tasks[r["issue"]]["state"]=r["state"]
+                    t=tasks[r["issue"]]
+                    if t["state"]=="done":
+                        continue
+                    if t["state"] not in ("waiting_merge","publishing","waiting_approval","fixing") or r["state"]=="failed":
+                        t["state"]=r["state"]
+                    elif r["state"] in ("queued","running"):
+                        t["pending"]=True
+            for number,chat in c.execute("SELECT number,chat FROM wb_links WHERE project=? AND owner=?",(project,actor)):
+                if chat in tasks:
+                    tasks[chat]["number"]=number
+                    if number in tasks:
+                        tasks[number]["chat"]=chat
         return dict(installed=installed_skills.listing(db,project,actor),actor=actor,role=lease[1],auth=auth_mode(),project=project,
                     branch=env("BASE_BRANCH","main"),mock=mock,bot=env("BOT_LOGIN","ai-bot"),
                     model=env("LLM_MODEL","Mock").split("/")[-1].split("?")[0][:80],
@@ -198,10 +221,12 @@ def install(app, db, flow, mock):
                 WHERE json_extract(payload,'$.project')=? AND json_extract(payload,'$.issue')=?
                 AND json_extract(payload,'$.actor')=? AND state='done'
                 ORDER BY rowid DESC LIMIT 1""",(project,task,actor)).fetchone()
+            versions=[dict(r) for r in c.execute("SELECT plan_id,plan,created FROM plan_versions WHERE project=? AND issue=? ORDER BY rowid DESC LIMIT 10",(project,task))]
+            tracked=c.execute("SELECT 1 FROM bot_heads WHERE project=? AND issue=?",(project,task)).fetchone()
         job=db.job(project,task) or {}
         messages=[dict(r) for r in reversed(rows)]
         seen={r["body"] for r in messages if r["author"]=="Agent"}
-        return dict(reference=ref[0] if ref else None,phases=[dict(r) for r in reversed(phases)],plan=job.get("plan",""),plan_id=job.get("plan_id",""),
+        return dict(versions=versions,tracked=bool(tracked),reference=ref[0] if ref else None,phases=[dict(r) for r in reversed(phases)],plan=job.get("plan",""),plan_id=job.get("plan_id",""),
             messages=[dict(author="Agent",body=r["body"]) for r in reversed(old) if r["body"] not in seen]+messages)
 
     @app.post(PREFIX+"/api/actions",status_code=202)
@@ -211,25 +236,41 @@ def install(app, db, flow, mock):
             if env("SKILLS_ENABLED","1")!="1" and a.action not in ("skill_disable","skill_remove"):
                 raise HTTPException(409,"服务器已关闭 Skills")
             return installed_skills.manage(db,project,actor,a.action,a.text.strip())
+        if a.action=="repair_preview" and not a.task:
+            check("plan")
+            return {"issue":issue_reference(a.text,project)}
+        if a.action=="ask" and a.publish:
+            raise HTTPException(400,"普通消息仅用于私聊")
+        if a.action=="plan" and not a.publish:
+            raise HTTPException(400,"请预览并确认公开说明")
         i=a.task or "w-"+sha(actor+a.nonce)[:24]
         private=i.startswith("w-")
         if not re.fullmatch(r"[1-9][0-9]{0,15}|w-[0-9a-f]{24}",i):
             raise HTTPException(400,"Issue 编号不正确")
+        forced=None
+        if a.action=="ask" and not private:
+            if a.text.lstrip().startswith("/"):
+                raise HTTPException(400,"请使用操作按钮切换阶段")
+            forced=i
+            i="w-"+sha(actor+a.nonce)[:24]
+            private=True
         job=db.job(project,i) or {}
         if a.action=="repair_preview":
             if private:
                 raise HTTPException(400,"请先指定 GitCode Issue 编号")
             check("plan")
-            if job.get("state") in ("fixing","publishing","waiting_merge","done"):
+            if job.get("state") in ("fixing","publishing","done"):
                 raise HTTPException(409,"该 Issue 已在修复或已提交 PR，请查看关联任务")
             try:
+                if job.get("pr"):
+                    flow.revision_head(project,i,job["pr"])
                 info=flow.api.issue(project,i)
             except GatewayError:
-                raise HTTPException(409,"无法读取 Issue，请检查编号和权限")
+                raise HTTPException(409,"无法核对 Issue 或原 PR 分支，请检查权限及最新提交")
             if not isinstance(info,dict) or not info.get("title") or info.get("state") in ("closed","close"):
                 raise HTTPException(409,"Issue 不存在或已关闭")
-            return dict(issue=i,title=str(info["title"])[:200],project=project)
-        if a.publish and (private or a.action not in ("plan","ask")):
+            return dict(issue=i,plan=job.get("plan_id",""),pr=job.get("pr",""),title=str(info["title"])[:200],project=project)
+        if a.publish and (private or a.action!="plan"):
             raise HTTPException(400,"只允许同步关联 Issue 的请求")
         if a.action!="approve" and not a.text.strip():
             raise HTTPException(400,"请填写任务内容")
@@ -237,39 +278,66 @@ def install(app, db, flow, mock):
             raise HTTPException(400,"修复任务需要关联 GitCode Issue")
         if a.action=="approve" and (job.get("state")!="waiting_approval" or not a.plan or a.plan!=job.get("plan_id")):
             raise HTTPException(409,"方案已变化，请刷新确认")
-        if job.get("state") in ("fixing","publishing","waiting_merge","done"):
+        if a.action=="plan" and a.plan!=job.get("plan_id",""):
+            raise HTTPException(409,"已有新方案，请刷新后再调整")
+        if job.get("state") in ("fixing","publishing","done"):
             raise HTTPException(409,"当前阶段不接受新指令")
         check("fix" if a.action=="approve" else "plan" if a.action=="plan" else job.get("mode","consult"))
         text=a.text.strip()
         reference=issue_reference(text,project) if private else None
+        if forced and reference and forced!=reference:
+            raise HTTPException(409,"请在首页切换到其他 Issue")
+        reference=forced or reference
         if not private:
-            if a.action=="ask" and text.startswith("/"):
-                raise HTTPException(400,"请使用操作按钮切换阶段")
             text="@"+env("BOT_LOGIN","ai-bot")+" "+(
                 "/fix "+a.plan if a.action=="approve" else ("/plan " if a.action=="plan" else "")+text)
         event=dict(project=project,actor=actor,issue=i,kind="workspace" if private else "note",
                    text=text,origin="workbench")
         if a.publish:
             event["public_note"]=a.text.strip()
+            event["previous_id"]=a.plan
+            if job.get("pr"):
+                event["revision"]=job["pr"]
         with db.conn() as c:
             c.execute("BEGIN IMMEDIATE")
             key=project+":web:"+actor+":"+a.nonce
             prior=c.execute("SELECT payload FROM events WHERE id=?",(key,)).fetchone()
             if prior:
                 return {"task":json.loads(prior[0])["issue"]}
-            if private and a.task and not c.execute("SELECT 1 FROM wb_meta WHERE project=? AND issue=? AND owner=?",(project,i,actor)).fetchone():
+            if a.action=="plan":
+                current=c.execute("SELECT plan_id,state,pr FROM jobs WHERE project=? AND issue=?",(project,i)).fetchone()
+                if current and (current["plan_id"]!=a.plan or current["state"] in ("done","fixing","publishing") or current["pr"]!=job.get("pr","")):
+                    raise HTTPException(409,"修复进度已变化，请刷新后核对")
+            if private and a.task and not forced and not c.execute("SELECT 1 FROM wb_meta WHERE project=? AND issue=? AND owner=?",(project,i,actor)).fetchone():
                 raise HTTPException(404)
-            if c.execute("""SELECT 1 FROM events WHERE state IN ('running','queued') AND
-                 json_extract(payload,'$.project')=? AND json_extract(payload,'$.issue')=?""",(project,i)).fetchone():
-                raise HTTPException(409,"任务执行中，请稍后再试")
-            if private:
-                if not reference and a.task:
+            chat=(i if private else a.chat)
+            if a.chat and not c.execute("SELECT 1 FROM wb_meta WHERE project=? AND issue=? AND owner=?",(project,a.chat,actor)).fetchone():
+                raise HTTPException(404)
+            if chat:
+                bound=c.execute("SELECT number FROM wb_links WHERE project=? AND owner=? AND chat=?",(project,actor,chat)).fetchone()
+                if private and not reference:
                     prev=c.execute("""SELECT json_extract(payload,'$.reference') FROM events
                         WHERE json_extract(payload,'$.project')=? AND json_extract(payload,'$.issue')=?
                         AND json_extract(payload,'$.actor')=? AND state='done'
                         ORDER BY rowid DESC LIMIT 1""",(project,i,actor)).fetchone()
-                    reference=prev[0] if prev else None
+                    reference=bound[0] if bound else prev[0] if prev else None
+                number=reference if private else i
+                if number:
+                    known=c.execute("SELECT chat FROM wb_links WHERE project=? AND owner=? AND number=?",(project,actor,number)).fetchone()
+                    if private:
+                        if known:
+                            chat=known[0]
+                        elif bound and bound[0]!=number:
+                            chat="w-"+sha(actor+a.nonce)[:24]
+                        event["issue"]=i=chat
+                    elif (bound and bound[0]!=number) or (known and known[0]!=chat):
+                        raise HTTPException(409,"会话与 Issue 不一致，请从目标 Issue 继续")
+                    c.execute("INSERT OR IGNORE INTO wb_links VALUES(?,?,?,?)",(project,actor,number,chat))
+            if private:
                 event["reference"]=reference
+            if c.execute("""SELECT 1 FROM events WHERE state IN ('running','queued') AND
+                 json_extract(payload,'$.project')=? AND json_extract(payload,'$.issue')=?""",(project,i)).fetchone():
+                raise HTTPException(409,"任务执行中，请稍后再试")
             c.execute("INSERT INTO events(id,payload) VALUES(?,?)",(key,json.dumps(event)))
             c.execute("""INSERT INTO wb_meta VALUES(?,?,?,?,?) ON CONFLICT(project,issue)
                      DO UPDATE SET updated=excluded.updated""",(project,i,actor if private else "",text[:70] if private else "Issue #"+i,time.time()))
@@ -298,6 +366,8 @@ def private_task(db,flow,event):
             db.record(p,i,"GitCode",f"未能完整读取 {p} #{number}，{reason}。本次未调用模型，请核对编号或权限后重试。")
             db.save(p,i,state="needs_info",mode="consult")
             return
+        linked=db.job(p,number) or {}
+        context["repair_task"]={k:linked.get(k,"") for k in ("state","plan","plan_id","pr")}
         label=f"#{number} · {source['title']}"
         db.record(p,i,"GitCode",f"已读取 {p} {label}（{source['state']}），本次获取 {len(source['comments'])} 条评论。仅在工作台回答。",label[:160])
         context.update(title=label,body=source["body"],comments=source["comments"],

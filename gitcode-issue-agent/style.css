@@ -6,3 +6,8 @@
 #repair label{display:flex;gap:12px;align-items:center}
 #repairText{border:1px solid #cbd2fc;border-radius:10px;padding:12px;min-height:130px;font-size:14px}
 #repairError{color:#ae3535}.repair-link{margin-top:16px;color:#4051bd}
+.mission{margin:20px 0 30px;background:#f8f9ff;border-color:#dce1fa;overflow-wrap:anywhere}
+.mission .controls{margin-top:15px}.mission details:last-child{border:0}
+.version{color:#4556b7;font-size:13px;margin-top:14px}
+.mission .panel{background:transparent;margin:0;padding:12px 0;border:none}
+#summary{white-space:pre-wrap;overflow-wrap:anywhere}.detail h2{overflow-wrap:anywhere}

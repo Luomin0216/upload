@@ -60,8 +60,12 @@ class DB:
             CREATE TABLE IF NOT EXISTS wb_meta(project TEXT,issue TEXT,owner TEXT,title TEXT,updated REAL,PRIMARY KEY(project,issue));
             CREATE TABLE IF NOT EXISTS wb_history(id INTEGER PRIMARY KEY,project TEXT,issue TEXT,author TEXT,body TEXT,created REAL);
             CREATE INDEX IF NOT EXISTS wb_trace ON wb_history(project,issue,id);
+            CREATE TABLE IF NOT EXISTS wb_links(project TEXT,owner TEXT,number TEXT,chat TEXT,PRIMARY KEY(project,owner,number),UNIQUE(project,owner,chat));
+            CREATE TABLE IF NOT EXISTS plan_versions(project TEXT,issue TEXT,plan_id TEXT,plan TEXT,created REAL,PRIMARY KEY(project,issue,plan_id));
+            CREATE TABLE IF NOT EXISTS bot_heads(project TEXT,issue TEXT,pr TEXT,head TEXT,PRIMARY KEY(project,issue));
             CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'queued',error TEXT);
             CREATE TABLE IF NOT EXISTS jobs(project TEXT,issue TEXT,state TEXT,mode TEXT,plan TEXT DEFAULT '',plan_id TEXT DEFAULT '',base_sha TEXT DEFAULT '',issue_hash TEXT DEFAULT '',pr TEXT DEFAULT '', PRIMARY KEY(project,issue));
+            INSERT OR IGNORE INTO plan_versions SELECT project,issue,plan_id,plan,0 FROM jobs WHERE plan_id!='';
             CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,project TEXT,issue TEXT,body TEXT);
             """)
     def record(self,p,i,author,body,title=None):
@@ -94,6 +98,8 @@ class DB:
         if not fields.keys()<=allowed: raise ValueError("bad fields")
         with self.conn() as c:
             c.execute("INSERT OR IGNORE INTO jobs(project,issue,state,mode) VALUES(?,?,'new','consult')",(p,i))
+            if fields.get("plan_id") and fields.get("plan"):
+                c.execute("INSERT OR IGNORE INTO plan_versions VALUES(?,?,?,?,?)",(p,i,fields["plan_id"],fields["plan"],time.time()))
             if fields:
                 c.execute("UPDATE jobs SET "+",".join(k+"=?" for k in fields)+" WHERE project=? AND issue=?",(*fields.values(),p,i))
     def by_pr(self,p,pr):
@@ -229,6 +235,18 @@ class GitCode:
         # The typed pr create command lacks the native Issue association/auto-close flags in v0.12.0.
         return self.call("POST", self.repo(p) + "/pulls", {"title":f"fix: issue #{i}","head":branch,"base":env("BASE_BRANCH","main"),"body":body,"draft":True,"inner_issue_nums":i,"close_related_issue":True})
 
+    def verify_pr(self,p,i,pr,head):
+        if self.mock:
+            return
+        item=self.call("GET",self.repo(p)+"/pulls/"+safe_number(pr))
+        source=item.get("head") or {}
+        target=item.get("base") or {}
+        if (item.get("state")!="open" or item.get("merged") or source.get("ref")!="ai/issue-"+i
+            or source.get("sha")!=head or not re.fullmatch("[0-9a-f]{40}",head)
+            or target.get("ref")!=env("BASE_BRANCH","main")
+            or any((b.get("repo") or {}).get("full_name")!=p for b in (source,target))):
+            raise GatewayError("Cannot verify open bot PR and unchanged head; reconcile manually")
+
     def merged(self, p, pr):
         return self.mock or self.call("GET", self.repo(p) + "/pulls/" + safe_number(pr)).get("state") == "merged"
 
@@ -359,7 +377,7 @@ def run_agent_container(docker, name):
 
 class AgentRunner:
     def __init__(self,mock): self.mock=mock
-    def execute(self,p,mode,context,base_sha=None,issue=None,authorize_write=None,reader=None,private_skills=()):
+    def execute(self,p,mode,context,base_sha=None,issue=None,authorize_write=None,reader=None,private_skills=(),update_head=None):
         if self.mock:
             if mode=="consult": return {"outcome":"answer","reply":"【MOCK】已分析示例项目，建议参考 README；可继续 @ai-bot 追问。","base_sha":"mock"}
             if mode=="plan":
@@ -372,7 +390,7 @@ class AgentRunner:
                     authorize_write("push_branch")
                 except GatewayError:
                     return {"outcome":"blocked","reply":"审批权限复核未通过，未推送修复分支。","base_sha":"mock"}
-            return {"outcome":"implemented","reply":"【MOCK】修复演示结果（并未执行真实代码或测试）。","verification":"模拟结果，未真实验证","patch":"mock","base_sha":"mock","branch":"ai/issue-"+issue}
+            return {"outcome":"implemented","reply":"【MOCK】修复演示结果（并未执行真实代码或测试）。","verification":"模拟结果，未真实验证","pushed_sha":"mock","patch":"mock","base_sha":"mock","branch":"ai/issue-"+issue}
         with tempfile.TemporaryDirectory(prefix="issue-agent-") as tmp:
             root=Path(tmp); repo=root/"repo"
             skills_enabled=env("SKILLS_ENABLED","1").strip()
@@ -392,10 +410,11 @@ class AgentRunner:
             else:
                 logger.info("Issue %s#%s phase=skills_disabled", p, issue)
             logger.info("Issue %s#%s phase=clone_repository mode=%s", p, issue, mode)
-            run_git(root,"clone","--depth","1","--single-branch","--branch",env("BASE_BRANCH","main"),git_remote(p),str(repo),auth=True)
+            source_branch="ai/issue-"+issue if update_head else env("BASE_BRANCH","main")
+            run_git(root,"clone","--depth","1","--single-branch","--branch",source_branch,git_remote(p),str(repo),auth=True)
             actual=run_git(repo,"rev-parse","HEAD").decode().strip()
             logger.info("Issue %s#%s phase=repository_ready", p, issue)
-            if base_sha and actual!=base_sha: return {"outcome":"blocked","reply":"目标分支已更新，请重新生成并确认方案。","base_sha":actual}
+            if (base_sha and actual!=base_sha) or (update_head and actual!=update_head): return {"outcome":"blocked","reply":"目标分支已更新，请重新生成并确认方案。","base_sha":actual}
             bundle=root/"source.tar"; bundle.write_bytes(run_git(repo,"archive","--format=tar","HEAD"))
             if reader is not None:
                 from gitcode_tools import GUIDE
@@ -447,9 +466,13 @@ class AgentRunner:
                     raise GatewayError("patch modifies restricted control files; manual review required")
                 branch="ai/issue-"+issue
                 # Never overwrite an existing branch. Reconcile on interrupted publish.
-                if run_git(repo,"ls-remote","--heads","origin","refs/heads/"+branch,auth=True).strip():
+                remote=run_git(repo,"ls-remote","--heads","origin","refs/heads/"+branch,auth=True).split()
+                if update_head:
+                    if not remote or remote[0].decode()!=update_head:
+                        raise GatewayError("PR branch changed; reconcile manually")
+                elif remote:
                     raise GatewayError("AI branch already exists; reconcile existing branch/PR manually")
-                run_git(repo,"checkout","-b",branch)
+                else: run_git(repo,"checkout","-b",branch)
                 run_git(repo,"-c","user.name=Issue Bot","-c","user.email=issue-bot@example.invalid","commit","-m",f"fix: issue #{issue}")
                 # Re-authorize the human approver after the model's long-running
                 # task, immediately before the first remote code write.
@@ -465,6 +488,7 @@ class AgentRunner:
                 run_git(repo,"push","origin","HEAD:refs/heads/"+branch,auth=True)
                 logger.info("Issue %s#%s phase=branch_pushed", p, issue)
                 result["branch"]=branch
+                result["pushed_sha"]=run_git(repo,"rev-parse","HEAD").decode().strip()
             result.pop("patch",None)
             return result
 
@@ -502,6 +526,14 @@ class Workflow:
             raise GatewayError(f"Fix authorization recheck denied before {phase}; role={role}")
         logger.info("Authorization recheck passed project=%s phase=%s role=%s",p,phase,role)
 
+    def revision_head(self,p,i,pr):
+        with self.db.conn() as c:
+            row=c.execute("SELECT head FROM bot_heads WHERE project=? AND issue=? AND pr=?",(p,i,pr)).fetchone()
+        if not row or not row[0]:
+            raise GatewayError("No recorded bot head for this PR")
+        self.api.verify_pr(p,i,pr,row[0])
+        return row[0]
+
     def process(self,e):
         p=e["project"]
         if p!=env("PROJECT","demo/issue-agent"):
@@ -533,7 +565,8 @@ class Workflow:
             if command is None:
                 logger.info("Issue %s#%s ignored reason=missing_bot_mention", p, i)
                 return
-            if job and job["state"] in {"waiting_merge","done","publishing","fixing"}:
+            revision=e.get("origin")=="workbench" and e.get("revision") and job and e["revision"]==job["pr"] and command.startswith("/plan ")
+            if job and (job["state"] in {"done","publishing","fixing"} or (job["state"]=="waiting_merge" and not revision)):
                 logger.info("Issue %s#%s ignored reason=job_state_blocks_comment state=%s", p, i, job["state"])
                 return
             verb=command.split()[0] if command.split() else ""
@@ -543,6 +576,8 @@ class Workflow:
             if mode=="fix" and verb!="/fix":
                 logger.info("Issue %s#%s ignored reason=fix_requires_approval", p, i)
                 return
+        if "previous_id" in e and e["previous_id"]!=(job or {}).get("plan_id",""):
+            raise GatewayError("Plan changed before dispatch; review latest plan")
         allowed,role=self.actor_decision(p,actor,mode)
         if not allowed:
             reason="actor_not_allowlisted" if auth_mode()=="allowlist" and role=="non_member" else "insufficient_project_or_approval_permission"
@@ -563,6 +598,8 @@ class Workflow:
                 self.db.save(p,i,state="needs_info")
                 self.api.comment(p,i,"Issue 内容已变更。请 /plan 重新分析。")
                 return
+        pr_id=job.get("pr") if job else None
+        update_head=self.revision_head(p,i,pr_id) if pr_id else None
         logger.info("Issue %s#%s phase=read_issue mode=%s", p, i, mode)
         issue=self.api.issue(p,i)
         if issue.get("state") in {"closed","close"}:
@@ -571,7 +608,8 @@ class Workflow:
             logger.info("Issue %s#%s ignored reason=issue_closed", p, i)
             return
         logger.info("Issue %s#%s phase=read_comments", p, i)
-        self.db.record(p,i,actor,e.get("text") or str(issue.get("body") or "新建 Issue")[:16000],str(issue.get("title") or "Issue #"+i)[:160])
+        if not (e.get("origin")=="workbench" and (e.get("public_note") or mode=="fix")):
+            self.db.record(p,i,actor,e.get("text") or str(issue.get("body") or "新建 Issue")[:16000],str(issue.get("title") or "Issue #"+i)[:160])
         comments=self.api.comments(p,i)
         with self.db.conn() as c:
             notes=c.execute("""SELECT payload FROM events WHERE state='done' AND json_extract(payload,'$.project')=?
@@ -582,18 +620,31 @@ class Workflow:
         context={"title":str(issue.get("title",""))[:4000],"body":str(issue.get("body",""))[:16000],
                  "comments":[{"author":(c.get("user") or {}).get("login",""),"body":str(c.get("body",""))[:2000]} for c in comments[:40]],
                  "latest":e.get("text","")[:4000],"approved_plan":job["plan"] if job and mode=="fix" else ""}
+        if mode=="plan" and job and job.get("plan"):
+            context["previous_plan"]=job["plan"]
+        if pr_id:
+            context["existing_pr"]=pr_id
+        prefix=""
         # Publish only the explicitly reviewed text. Private workspace history never enters this event.
         if e.get("origin")=="workbench" and mode=="plan" and e.get("public_note"):
             note=e["public_note"].strip()
             fence="`"*(max([2]+[len(x) for x in re.findall(r"`+",note)])+1)
             heading="补充修复信息" if job and job["mode"]=="plan" else "发起修复分析"
-            self.api.comment(p,i,f"### {heading} · AI 工作台\n\n操作人 `{actor}`\n\n{fence}text\n{note}\n{fence}\n\n正在核对问题与验收条件，确认方案后才会改动代码。")
+            announcement=f"### {heading} · AI 工作台\n\n操作人 `{actor}`\n\n{fence}text\n{note}\n{fence}\n\n正在核对问题与验收条件，确认方案后才会改动代码。"
+            if not job or job["mode"]!="plan":
+                self.api.comment(p,i,announcement)
+            else:
+                prefix=announcement.removesuffix("正在核对问题与验收条件，确认方案后才会改动代码。")
         if mode=="fix":
             if e.get("origin")=="workbench":
                 self.api.comment(p,i,f"### 修复方案已确认 · AI 工作台\n\n`{actor}` 已批准方案 `{job['plan_id']}`，开始修复与验证。创建 PR 后仍需人工检视。")
             self.db.save(p,i,state="fixing")
+            def authorize(phase):
+                self.require_fix_permission(p,actor,phase)
+                if pr_id and self.revision_head(p,i,pr_id)!=update_head:
+                    raise GatewayError("PR head changed")
             r=self.runner.execute(p,mode,context,base_sha=job["base_sha"],issue=i,
-                                  authorize_write=lambda phase: self.require_fix_permission(p,actor,phase))
+                                  authorize_write=authorize,**({"update_head":update_head} if pr_id else {}))
             if r.get("outcome")!="implemented" or not r.get("branch"):
                 self.db.save(p,i,state="needs_info",mode="plan")
                 self.api.comment(p,i,render_blocked(r,mention))
@@ -601,24 +652,33 @@ class Workflow:
             self.db.save(p,i,state="publishing")
             # A branch may already have been pushed. Never auto-replay if the
             # new permission check fails; leave publishing for reconciliation.
+            if pr_id:
+                with self.db.conn() as c:
+                    c.execute("UPDATE bot_heads SET head=? WHERE project=? AND issue=? AND pr=?",(r["pushed_sha"],p,i,pr_id))
+                self.db.save(p,i,state="waiting_merge")
+                self.api.comment(p,i,f"### 已更新 PR #{pr_id}，待重新检视\n\n"+str(r.get("reply",""))+"\n\nAgent 自报验证："+str(r.get("verification") or "未提供"))
+                return
             self.require_fix_permission(p,actor,"create_pr")
             description=f"关联 Issue #{i}\n\n已批准方案：\n{job['plan']}\n\nAgent 报告（未经独立核验）：\n{r.get('reply','')}\n\n验证：\n{r.get('verification','未提供')}\n\n请以正式 CI 与人工评审为准。"
             pr=self.api.create_pr(p,i,r["branch"],description)
             number=safe_number(pr["number"])
+            if r.get("pushed_sha"):
+                with self.db.conn() as c:
+                    c.execute("INSERT OR REPLACE INTO bot_heads VALUES(?,?,?,?)",(p,i,number,r["pushed_sha"]))
             self.db.save(p,i,state="waiting_merge",pr=number,mode="plan")
             self.api.comment(p,i,render_pr_created(r,number,pr.get("html_url",pr.get("web_url",""))))
             return
         self.db.save(p,i,state="analyzing",mode=mode)
         logger.info("Issue %s#%s phase=analyzing mode=%s", p, i, mode)
-        r=self.runner.execute(p,mode,context,issue=i)
+        r=self.runner.execute(p,mode,context,issue=i,**({"update_head":update_head} if pr_id else {}))
         if mode=="plan" and r.get("outcome")=="plan" and r.get("plan"):
             fingerprint=sha(json.dumps(context,sort_keys=True,ensure_ascii=False)+r["plan"]+r["base_sha"])[:12]
             self.db.save(p,i,state="waiting_approval",mode="plan",plan=r["plan"],plan_id=fingerprint,base_sha=r["base_sha"],
                          issue_hash=sha(str(issue.get("title"))+"\n"+str(issue.get("body"))))
-            self.api.comment(p,i,render_plan(r,mention,fingerprint))
+            self.api.comment(p,i,prefix+render_plan(r,mention,fingerprint))
         elif r.get("outcome")=="clarify" or mode=="plan":
             self.db.save(p,i,state="needs_info",mode=mode)
-            self.api.comment(p,i,render_clarify(r,mention))
+            self.api.comment(p,i,prefix+render_clarify(r,mention))
         else:
             self.db.save(p,i,state="answered",mode="consult")
             self.api.comment(p,i,render_answer(r,mention))
