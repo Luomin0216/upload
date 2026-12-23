@@ -1,0 +1,250 @@
+"""Trusted gateway; all remote writes are performed here, not by Agent."""
+import hashlib, hmac, json, os, re, sqlite3, subprocess, tempfile, uuid
+from pathlib import Path
+from urllib.parse import quote
+import httpx
+from dotenv import load_dotenv
+load_dotenv()
+PROJECT_RE = re.compile(r"^[\w.-]+/[\w.-]+$", re.ASCII)
+DIGITS = re.compile(r"^[0-9]+$")
+def env(name,default=""): return os.environ.get(name,default)
+def users(name): return {s.strip() for s in env(name).split(",") if s.strip()}
+def safe_number(v):
+    v=str(v)
+    if not DIGITS.fullmatch(v): raise ValueError("invalid issue or PR number")
+    return v
+def sha(text): return hashlib.sha256(text.encode()).hexdigest()
+def signature_valid(body, headers, secret):
+    sig=headers.get("x-gitcode-signature-256","")
+    expected="sha256="+hmac.new(secret.encode(),body,hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig,expected)
+def normalize(payload):
+    kind=payload.get("object_kind") or payload.get("event_type")
+    a=payload.get("object_attributes") or {}
+    project=(payload.get("project") or {}).get("path_with_namespace","")
+    actor=(payload.get("user") or {}).get("username","")
+    if not PROJECT_RE.fullmatch(project): return None
+    if kind=="issue" and a.get("action")=="open":
+        return {"kind":"open","project":project,"actor":actor,"issue":safe_number(a["iid"]),"labels":[x.get("title",x.get("name","")) if isinstance(x,dict) else str(x) for x in payload.get("labels",[])]}
+    if kind=="note" and a.get("noteable_type")=="Issue" and not a.get("system"):
+        issue=payload.get("issue") or {}
+        return {"kind":"note","project":project,"actor":actor,"issue":safe_number(issue["iid"]),"text":a.get("note",""),"comment_id":str(a["id"])}
+    if kind=="merge_request" and a.get("action")=="merge":
+        return {"kind":"merged","project":project,"actor":actor,"pr":safe_number(a["iid"])}
+    return None
+
+class DB:
+    def __init__(self,path):
+        self.path=str(path); Path(path).parent.mkdir(parents=True,exist_ok=True)
+        with self.conn() as c:
+            c.executescript("""
+            CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'queued',error TEXT);
+            CREATE TABLE IF NOT EXISTS jobs(project TEXT,issue TEXT,state TEXT,mode TEXT,plan TEXT DEFAULT '',plan_id TEXT DEFAULT '',base_sha TEXT DEFAULT '',issue_hash TEXT DEFAULT '',pr TEXT DEFAULT '', PRIMARY KEY(project,issue));
+            CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,project TEXT,issue TEXT,body TEXT);
+            """)
+    def conn(self):
+        c=sqlite3.connect(self.path,timeout=20); c.row_factory=sqlite3.Row; return c
+    def enqueue(self,key,event):
+        with self.conn() as c:
+            return c.execute("INSERT OR IGNORE INTO events(id,payload) VALUES(?,?)",(key,json.dumps(event))).rowcount
+    def claim(self):
+        with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            r=c.execute("SELECT * FROM events WHERE state='queued' ORDER BY rowid LIMIT 1").fetchone()
+            if r: c.execute("UPDATE events SET state='running' WHERE id=?",(r["id"],))
+            return dict(r) if r else None
+    def finish(self,key,error=None):
+        with self.conn() as c: c.execute("UPDATE events SET state=?,error=? WHERE id=?",("failed" if error else "done",error,key))
+    def recover(self):
+        with self.conn() as c: c.execute("UPDATE events SET state='failed',error='Interrupted; reconcile remote writes before retrying' WHERE state='running'")
+    def job(self,p,i):
+        with self.conn() as c:
+            r=c.execute("SELECT * FROM jobs WHERE project=? AND issue=?",(p,i)).fetchone()
+            return dict(r) if r else None
+    def save(self,p,i,**fields):
+        allowed={"state","mode","plan","plan_id","base_sha","issue_hash","pr"}
+        if not fields.keys()<=allowed: raise ValueError("bad fields")
+        with self.conn() as c:
+            c.execute("INSERT OR IGNORE INTO jobs(project,issue,state,mode) VALUES(?,?,'new','consult')",(p,i))
+            if fields:
+                c.execute("UPDATE jobs SET "+",".join(k+"=?" for k in fields)+" WHERE project=? AND issue=?",(*fields.values(),p,i))
+    def by_pr(self,p,pr):
+        with self.conn() as c:
+            r=c.execute("SELECT * FROM jobs WHERE project=? AND pr=?",(p,pr)).fetchone()
+            return dict(r) if r else None
+    def log(self,p,i,text):
+        with self.conn() as c: c.execute("INSERT INTO outbox(project,issue,body) VALUES(?,?,?)",(p,i,text))
+    def status(self):
+        with self.conn() as c:
+            return {t:[dict(r) for r in c.execute("SELECT * FROM "+t)] for t in ["events","jobs","outbox"]}
+
+class GitCode:
+    def __init__(self,db,mock):
+        self.db=db; self.mock=mock
+        self.client=None if mock else httpx.Client(base_url="https://api.gitcode.com/api/v5",timeout=30,follow_redirects=False,trust_env=False)
+        self.token=env("GITCODE_TOKEN")
+    def call(self,method,path,body=None,params=None):
+        try:
+            r=self.client.request(method,path,params={"access_token":self.token,**(params or {})},json=body)
+            if not r.is_success: raise RuntimeError(f"GitCode {method} failed: HTTP {r.status_code}")
+            return r.json() if r.content else {}
+        except httpx.HTTPError:
+            raise RuntimeError("GitCode transport error; verify remote state before retrying") from None
+    def repo(self,p): return "/repos/"+"/".join(quote(x,safe="") for x in p.split("/"))
+    def issue(self,p,i):
+        if self.mock: return {"title":"示例缺陷" if i=="2" else "使用咨询","body":"空描述触发异常" if i=="2" else "如何使用项目？","state":"open"}
+        return self.call("GET",self.repo(p)+"/issues/"+i)
+    def comments(self,p,i):
+        if self.mock: return []
+        return self.call("GET",self.repo(p)+"/issues/"+i+"/comments",params={"per_page":40,"order":"desc"})
+    def comment(self,p,i,text):
+        if not self.mock: self.call("POST",self.repo(p)+"/issues/"+i+"/comments",{"body":text})
+        self.db.log(p,i,text)
+    def create_pr(self,p,i,branch,body):
+        if self.mock: return {"number":128,"html_url":"mock://pull/128"}
+        return self.call("POST",self.repo(p)+"/pulls",{"title":f"fix: issue #{i}","head":branch,"base":env("BASE_BRANCH","main"),"body":body,"draft":True,"inner_issue_nums":i,"close_related_issue":True})
+    def merged(self,p,pr):
+        return self.mock or self.call("GET",self.repo(p)+"/pulls/"+pr).get("state")=="merged"
+
+def run_git(cwd,*args,auth=False,**kwargs):
+    e=dict(os.environ)
+    # Do not inherit user git config or allow repository hooks to execute.
+    e.update(GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL="/dev/null",GIT_TERMINAL_PROMPT="0")
+    e.pop("GIT_CONFIG_COUNT",None)
+    cmd=["git","-c","core.hooksPath=/dev/null","-c","protocol.file.allow=never"]
+    if auth:
+        import base64
+        cred=base64.b64encode(f'{env("GITCODE_GIT_USER")}:{env("GITCODE_TOKEN")}'.encode()).decode()
+        e.update(GIT_CONFIG_COUNT="1",GIT_CONFIG_KEY_0="http.https://gitcode.com/.extraHeader",GIT_CONFIG_VALUE_0="Authorization: Basic "+cred)
+    try:
+        return subprocess.check_output(cmd+list(args),cwd=cwd,env=e,stderr=subprocess.DEVNULL,timeout=120,**kwargs)
+    except (subprocess.SubprocessError,OSError):
+        raise RuntimeError("Git operation failed; check permissions, branch and remote state") from None
+
+class AgentRunner:
+    def __init__(self,mock): self.mock=mock
+    def execute(self,p,mode,context,base_sha=None,issue=None):
+        if self.mock:
+            if mode=="consult": return {"outcome":"answer","reply":"【MOCK】已分析示例项目，建议参考 README；可继续 @ai-bot 追问。","base_sha":"mock"}
+            if mode=="plan":
+                if not context.get("latest"): return {"outcome":"clarify","reply":"【MOCK】请补充软件版本、复现步骤及期望行为。","base_sha":"mock"}
+                return {"outcome":"plan","reply":"【MOCK】问题已明确。","plan":"增加空值判断并新增回归测试。","base_sha":"mock"}
+            return {"outcome":"implemented","reply":"【MOCK】修复演示结果（并未执行真实代码或测试）。","verification":"模拟结果，未真实验证","patch":"mock","base_sha":"mock","branch":"ai/issue-"+issue}
+        with tempfile.TemporaryDirectory(prefix="issue-agent-") as tmp:
+            root=Path(tmp); repo=root/"repo"
+            run_git(root,"clone","--depth","1","--single-branch","--branch",env("BASE_BRANCH","main"),"https://gitcode.com/"+p+".git",str(repo),auth=True)
+            actual=run_git(repo,"rev-parse","HEAD").decode().strip()
+            if base_sha and actual!=base_sha: return {"outcome":"blocked","reply":"目标分支已更新，请重新生成并确认方案。","base_sha":actual}
+            bundle=root/"source.tar"; bundle.write_bytes(run_git(repo,"archive","--format=tar","HEAD"))
+            req=root/"request.json"; req.write_text(json.dumps({"mode":mode,**context},ensure_ascii=False))
+            for f in [bundle,req]: f.chmod(0o644)
+            name="issue-agent-"+uuid.uuid4().hex[:12]
+            docker=["docker","run","--rm","--name",name,"--cpus=2","--memory=3g","--pids-limit=256","--cap-drop=ALL","--security-opt=no-new-privileges","--read-only","--tmpfs","/tmp:rw,exec,nosuid,size=2g","--mount",f"type=bind,src={bundle},dst=/input/source.tar,readonly","--mount",f"type=bind,src={req},dst=/input/request.json,readonly"]
+            for k in ["LLM_MODEL","LLM_API_KEY","LLM_BASE_URL"]: docker.extend(["-e",k])
+            docker.append(env("AGENT_IMAGE","gitcode-issue-agent-runner:local"))
+            try:
+                raw=subprocess.check_output(docker,stderr=subprocess.DEVNULL,timeout=int(env("AGENT_TIMEOUT","600")))
+            except (subprocess.SubprocessError,OSError):
+                raise RuntimeError("Agent sandbox failed or timed out; check model, image and limits") from None
+            finally:
+                subprocess.run(["docker","rm","-f",name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False)
+            lines=[x for x in raw.splitlines() if x.startswith(b"ISSUE_AGENT_RESULT=")]
+            if not lines: raise RuntimeError("Agent returned no structured result")
+            result=json.loads(lines[-1].split(b"=",1)[1]); result["base_sha"]=actual
+            if mode=="fix" and result.get("outcome")=="implemented":
+                patch=result.get("patch","").encode("utf-8","surrogateescape")
+                if not patch: return {"outcome":"blocked","reply":"未发现代码变更，未创建 PR。","base_sha":actual}
+                if len(patch)>2_000_000: raise RuntimeError("patch too large")
+                # Git applies patch to the clean trusted clone, not the Agent's git directory.
+                run_git(repo,"apply","--check","--index",input=patch)
+                run_git(repo,"apply","--index",input=patch)
+                changed=run_git(repo,"diff","--cached","--name-only","-z").decode().split("\0")
+                # Block obvious control-plane files; repository policy remains authoritative.
+                if any(x.startswith((".git/",".github/",".gitcode/",".atomgit/",".gitee/",".gitlab/")) or x in [".gitmodules","AGENTS.md",".gitlab-ci.yml"] for x in changed):
+                    raise RuntimeError("patch modifies restricted control files; manual review required")
+                branch="ai/issue-"+issue
+                # Never overwrite an existing branch. Reconcile on interrupted publish.
+                if run_git(repo,"ls-remote","--heads","origin","refs/heads/"+branch,auth=True).strip():
+                    raise RuntimeError("AI branch already exists; reconcile existing branch/PR manually")
+                run_git(repo,"checkout","-b",branch)
+                run_git(repo,"-c","user.name=Issue Bot","-c","user.email=issue-bot@example.invalid","commit","-m",f"fix: issue #{issue}")
+                run_git(repo,"push","origin","HEAD:refs/heads/"+branch,auth=True)
+                result["branch"]=branch
+            result.pop("patch",None)
+            return result
+
+class Workflow:
+    def __init__(self,db,api,runner):
+        self.db=db; self.api=api; self.runner=runner
+    def process(self,e):
+        p=e["project"]
+        if p!=env("PROJECT","demo/issue-agent"): return
+        if e["kind"]=="merged":
+            job=self.db.by_pr(p,e["pr"])
+            if job and job["state"]!="done" and self.api.merged(p,e["pr"]):
+                self.api.comment(p,job["issue"],f"✅ 已确认 PR #{e['pr']} 合入。修复闭环完成；Issue 是否关闭以仓库设置及关联关系为准。")
+                self.db.save(p,job["issue"],state="done")
+            return
+        actor=e["actor"]
+        if actor==env("BOT_LOGIN","ai-bot") or actor not in users("TRIGGER_USERS")|users("APPROVER_USERS"): return
+        i=e["issue"]; job=self.db.job(p,i)
+        mention="@"+env("BOT_LOGIN","ai-bot")
+        if e["kind"]=="open":
+            if job: return
+            mode="plan" if {"bug","ai-fix"} & set(e.get("labels",[])) else "consult"
+        else:
+            text=e["text"].strip()
+            if not text.startswith(mention) or (len(text)>len(mention) and not text[len(mention)].isspace()): return
+            command=text[len(mention):].strip()
+            if job and job["state"] in {"waiting_merge","done","publishing","fixing"}: return
+            if command.startswith("/fix"):
+                if actor not in users("APPROVER_USERS"):
+                    self.api.comment(p,i,"⛔ 仅配置的维护者可以批准修复。")
+                    return
+                parts=command.split()
+                if not job or job["state"]!="waiting_approval" or len(parts)!=2 or parts[1]!=job["plan_id"]:
+                    self.api.comment(p,i,"未找到匹配的待确认方案。请回复机器人给出的完整 /fix 命令，或 /plan 重新生成。")
+                    return
+                fresh=self.api.issue(p,i)
+                if sha(str(fresh.get("title"))+"\n"+str(fresh.get("body")))!=job["issue_hash"]:
+                    self.db.save(p,i,state="needs_info")
+                    self.api.comment(p,i,"Issue 内容已变更。请 /plan 重新分析。")
+                    return
+                mode="fix"
+            elif command.startswith("/plan"): mode="plan"
+            else: mode=job["mode"] if job else "consult"
+            if mode=="fix" and not command.startswith("/fix"): return
+        issue=self.api.issue(p,i)
+        if issue.get("state") in {"closed","close"}: return
+        comments=self.api.comments(p,i)
+        # Full issue + recent comments from GitCode, prior plan and latest message preserve context.
+        context={"title":str(issue.get("title",""))[:4000],"body":str(issue.get("body",""))[:16000],
+                 "comments":[{"author":(c.get("user") or {}).get("login",""),"body":str(c.get("body",""))[:2000]} for c in comments[:40]],
+                 "latest":e.get("text","")[:4000],"approved_plan":job["plan"] if job and mode=="fix" else ""}
+        if mode=="fix":
+            self.db.save(p,i,state="fixing")
+            r=self.runner.execute(p,mode,context,base_sha=job["base_sha"],issue=i)
+            if r.get("outcome")!="implemented" or not r.get("branch"):
+                self.db.save(p,i,state="needs_info",mode="plan")
+                self.api.comment(p,i,"修复未完成："+str(r.get("reply","请人工检查"))+"\n可回复 "+mention+" /plan 重新制定方案。")
+                return
+            self.db.save(p,i,state="publishing")
+            description=f"关联 Issue #{i}\n\n已批准方案：\n{job['plan']}\n\nAgent 报告（未经独立核验）：\n{r.get('reply','')}\n\n验证：\n{r.get('verification','未提供')}\n\n请以正式 CI 与人工评审为准。"
+            pr=self.api.create_pr(p,i,r["branch"],description)
+            number=safe_number(pr["number"])
+            self.db.save(p,i,state="waiting_merge",pr=number,mode="plan")
+            self.api.comment(p,i,f"已创建草稿 PR #{number}：{pr.get('html_url',pr.get('web_url',''))}\n{r.get('reply','')}\nAgent 自报验证：{r.get('verification','未提供')}\n请等待 CI 与维护者评审、合入。")
+            return
+        self.db.save(p,i,state="analyzing",mode=mode)
+        r=self.runner.execute(p,mode,context,issue=i)
+        if mode=="plan" and r.get("outcome")=="plan" and r.get("plan"):
+            fingerprint=sha(json.dumps(context,sort_keys=True,ensure_ascii=False)+r["plan"]+r["base_sha"])[:12]
+            self.db.save(p,i,state="waiting_approval",mode="plan",plan=r["plan"],plan_id=fingerprint,base_sha=r["base_sha"],
+                         issue_hash=sha(str(issue.get("title"))+"\n"+str(issue.get("body"))))
+            self.api.comment(p,i,f"**待确认方案**\n{r['reply']}\n\n{r['plan']}\n\n维护者确认：`{mention} /fix {fingerprint}`")
+        elif r.get("outcome")=="clarify" or mode=="plan":
+            self.db.save(p,i,state="needs_info",mode=mode)
+            self.api.comment(p,i,"**待补充信息**\n"+str(r.get("reply","请补充描述"))+"\n请 @机器人 继续回复。")
+        else:
+            self.db.save(p,i,state="answered",mode="consult")
+            self.api.comment(p,i,str(r.get("reply","未生成有效解答"))+f"\n如确认是缺陷，可回复 `{mention} /plan` 转入修复作业。")

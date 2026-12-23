@@ -1,0 +1,60 @@
+import asyncio, json, re, threading, time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from fastapi import FastAPI, Request, HTTPException
+from core import DB, GitCode, AgentRunner, Workflow, env, users, normalize, signature_valid, sha, PROJECT_RE
+
+mock=env("MODE","mock")=="mock"
+if env("MODE","mock") not in {"mock","real"}: raise RuntimeError("MODE must be mock or real")
+secret=env("WEBHOOK_SECRET")
+if len(secret)<32 or secret.startswith("replace-"): raise RuntimeError("Set a random WEBHOOK_SECRET (at least 32 characters)")
+if not mock:
+    for k in ["PROJECT","BASE_BRANCH","BOT_LOGIN","GITCODE_TOKEN","GITCODE_GIT_USER","LLM_API_KEY","LLM_BASE_URL","LLM_MODEL","TRIGGER_USERS","APPROVER_USERS"]:
+        if not env(k): raise RuntimeError("Missing "+k)
+    if not PROJECT_RE.fullmatch(env("PROJECT")): raise RuntimeError("Invalid PROJECT")
+    if not re.fullmatch(r"[a-zA-Z0-9_.][a-zA-Z0-9_./-]*",env("BASE_BRANCH")): raise RuntimeError("Invalid BASE_BRANCH")
+db=DB(Path(env("DATA_DIR","./data"))/"state.db")
+workflow=Workflow(db,GitCode(db,mock),AgentRunner(mock))
+stop=threading.Event()
+
+def worker():
+    db.recover()
+    while not stop.is_set():
+        row=db.claim()
+        if not row:
+            stop.wait(.25); continue
+        try: workflow.process(json.loads(row["payload"])); db.finish(row["id"])
+        except Exception as ex:
+            # Don't leak tokens, URLs or raw model/tool logs.
+            db.finish(row["id"],type(ex).__name__+": execution failed; inspect local configuration and reconcile any writes")
+
+@asynccontextmanager
+async def lifespan(app):
+    stop.clear()
+    thread=threading.Thread(target=worker,daemon=True)
+    thread.start()
+    yield
+    stop.set()
+app=FastAPI(title="GitCode Issue Agent MVP",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+
+@app.get("/health")
+def health(): return {"status":"ok","mode":"mock" if mock else "real"}
+
+@app.post("/webhook/gitcode",status_code=202)
+async def hook(req:Request):
+    # Limit body while receiving it; verify raw bytes before JSON parsing.
+    data=bytearray()
+    async for chunk in req.stream():
+        data.extend(chunk)
+        if len(data)>1_000_000: raise HTTPException(413,"payload too large")
+    raw=bytes(data)
+    if not signature_valid(raw,req.headers,secret): raise HTTPException(401,"invalid signature")
+    try:
+        payload=json.loads(raw); event=normalize(payload)
+    except (ValueError,KeyError,TypeError,AttributeError): raise HTTPException(400,"invalid event")
+    if not event or event["project"]!=env("PROJECT","demo/issue-agent"): return {"accepted":False}
+    # Stable entity IDs avoid repeating a new-issue or comment action after webhook retries.
+    if event["kind"]=="note": key=event["project"]+":note:"+event["comment_id"]
+    elif event["kind"]=="open": key=event["project"]+":open:"+event["issue"]
+    else: key=event["project"]+":merge:"+event["pr"]
+    return {"accepted":bool(db.enqueue(key,event))}

@@ -1,0 +1,122 @@
+# GitCode Issue Agent MVP（Ubuntu + Docker + OpenAI-compatible API）
+
+本包是可运行的源码骨架：本地 Mock 流程无需模型、仓库、Docker；真实模式使用 GitCode REST API、Git CLI、OpenHands SDK 与每次任务单独创建的 Docker 容器。**当前不需要部署 OpenHands UI、Automation Server、Redis 或 PostgreSQL。** Gateway 在宿主机上运行，以可信服务身份管理 Docker，不向沙箱挂载 Docker socket，也不将 GitCode Token 传给沙箱。
+
+## 架构与边界
+
+GitCode Issue/评论/PR Hook → HTTPS 反向代理 → FastAPI 网关 → SQLite 持久化事件队列（单 Worker）→ Workflow → 每次任务隔离容器中的 OpenHands SDK（模型 API + 工作区）→ 返回文本或 Git patch → 网关校验/推送 AI 分支 → 草稿 PR / 评论回写。最终合入由维护者在 GitCode 负责，收到 merge Hook 后再查 PR state，确认合入后回写评论。创建 PR 请求提供关联 issue 与合入后关闭选项；实际关闭依赖仓库配置、权限和平台关联实际生效。
+
+- 咨询：默认新 Issue 即咨询，Agent 基于仓库代码、文档解答；@ai-bot 追问、/plan 转修复。
+- 缺陷：bug 或 ai-fix 标签进入规范检查/补齐/计划；可由白名单用户主动 /plan。维护者回复准确的 /fix 方案标识，授权后进入修复，若目标 SHA 或 Issue 正文变化则要求重新规划。
+- 交付：Agent 只产出补丁；网关在原始可信 clone 中检查并应用、推送 ai/issue-N、创建草稿 PR；人工审查、正式 CI 验证、合入。Agent 自报测试不视为 CI 通过。
+- 多轮：每次新对话重新获取 Issue 和最近 40 条评论，SQLite 保留阶段和方案；不持久化完整 OpenHands 内部会话、终端状态。
+- 单项目、单 Worker、有意不自动重试不确定的外部写入。若服务中断，running 事件变 failed；应人工核对 PR、分支和评论再恢复，不要盲目清空状态重跑。
+
+## 1. 准备
+
+Ubuntu 24.04 推荐，宿主 Python 3.12，Docker Engine，可用模型 API。Docker 需要能正常执行，模型服务需可从 Docker 容器访问；非本机环回地址。建议给机器人独立的短期最小权限 Token，禁止直接推主分支。准备带 README 和简单测试的测试仓库（最小镜像只内置 Python/Git/Bash，Java/Node/Go 等需按项目增加镜像依赖）。
+
+安装宿主机基础依赖：
+```sh
+sudo apt update
+sudo apt install -y python3 python3-venv git ca-certificates curl
+python3 --version
+docker version
+```
+Docker 安装参照 https://docs.docker.com/engine/install/ubuntu/ ，不建议直接开放 Docker TCP 端口或 socket。运行 Gateway 的专用用户需要能调用 Docker（Docker 组等价于高权限；仅在隔离的验证服务器上使用）。不向公网暴露 Gateway 8000。
+
+## 2. 先跑通 Mock
+
+```sh
+./setup.sh
+./start.sh
+```
+另开终端：
+```sh
+.venv/bin/python demo.py
+.venv/bin/python show_state.py
+.venv/bin/python -m unittest discover -s tests -v
+```
+Mock 不会调用模型、GitCode 或 Docker。demo.py 发送 5 个带签名 Hook，展示自动咨询，bug 缺失信息，用户补齐，维护者确认方案，模拟 PR 合入回写。演示固定项目 demo/issue-agent、用户 alice、机器人 ai-bot。预期两个作业分别 answered / done。重复运行使用新的 DATA_DIR（停服务，修改 .env；不要清空真实状态）。
+
+## 3. 构建 Agent 镜像并配置真实模式
+
+```sh
+./setup.sh --with-agent
+chmod 600 .env
+nano .env
+```
+修改以下实际参数（不要将真实凭证发给他人或提交 Git）：
+```dotenv
+MODE=real
+PROJECT=your-org/your-repo
+BASE_BRANCH=main
+BOT_LOGIN=your-bot
+TRIGGER_USERS=your-maintainer,your-test-user
+APPROVER_USERS=your-maintainer
+GITCODE_TOKEN=your-gitcode-token
+GITCODE_GIT_USER=your-bot-git-login
+LLM_BASE_URL=https://your-model-api.example/v1
+LLM_API_KEY=your-api-key
+LLM_MODEL=openai/your-factual-model-id
+DATA_DIR=./data-real
+```
+LLM_MODEL 使用 LiteLLM provider/model 形式，模型必须支持可靠的工具调用。若模型 API 只支持文本对话，OpenHands Agent 无法正常执行。实际 Git HTTPS 认证格式请由你的 GitCode 项目账号验证，本实现基于用户名+PAT Basic HTTP header，API token 按官方 access_token query 传入。固定 GitCode 官方 API 和 gitcode.com clone URL，避免采用 Hook 里可被注入的 URL。
+
+真实数据必须分离于 Mock 数据。重启 ./start.sh，确认 curl http://127.0.0.1:8000/health 返回 real。
+
+## 4. 配置公开、HTTPS 的 Hook 入口
+
+示例 Caddyfile.example 默认只开放 /webhook/gitcode，应用后端一直监听 127.0.0.1。准备域名 DNS、配置受信 TLS（如 Caddy 自动 TLS 或现有 Nginx 反代）。不要公开 SQLite、状态查询或 Docker 服务。加入请求速率限制、源流量限制、日志/告警。公网转发只到 Hook；在 GitCode 项目设置 → WebHook 添加：
+- URL: https://你的域名/webhook/gitcode
+- 事件：Issue、Note（评论）、Pull Request
+- 选用**签名密钥**，与 .env 中 WEBHOOK_SECRET 一致（不是只填普通 WebHook 密码）
+- 请求体 JSON
+- 服务端验证 X-GitCode-Signature-256（sha256=...），事件去重以项目 + issue/comment/PR 编号为准。
+
+检查 GitCode WebHook 投递记录，预期 202。注意真实平台的 Hook 字段/签名、Git clone 权限及 PR API 参数需实际联调。
+
+## 5. 真机验收建议
+
+1. 白名单测试用户创建咨询 Issue，收到代码/文档依据的回复。
+2. 同一用户评论 @机器人 追问，收到上下文相关回答。
+3. 创建 bug 标签 Issue（故意缺少复现/期望），Agent 请求补齐；随后 @机器人 回复信息，生成可确认方案。
+4. 由非维护者发 /fix，确认未执行；维护者回复机器人显示的完整 @机器人 /fix <方案标识>。
+5. 确认创建 ai/issue-编号 分支及草稿 PR（不覆盖现有分支），PR 引用 Issue，检视差异并跑 CI。
+6. 维护者在 GitCode 将草稿标记就绪、正常评审合入；等待 Hook 后确认 Issue 回写完成，检查关联 Issue 关闭行为。
+7. 重投相同 Hook 不重复触发；篡改签名返回 401；非白名单事件不执行。
+
+测试失败可用 .venv/bin/python show_state.py 在宿主机查看 SQLite 队列/作业/评论记录（原始事件含用户信息，不得公开）。日志错误刻意不输出 API URL、凭据和原始模型日志。
+
+## 6. 安全与限制（MVP，不是生产方案）
+
+- 白名单测试项目 + 白名单用户，公开项目中的陌生用户默认不触发模型。审批使用显式维护者登录名白名单，生产需接入实时角色权限 API。
+- 沙箱只获得源码快照、任务输入和模型凭据，不获得 GitCode Token/宿主 Git 配置/Docker socket；无宿主网络模式，capabilities 全部移除，有 CPU、内存、PID、超时限制，容器执行结束自动删除。
+- **Docker 不是绝对安全边界**：模型 API key 在容器环境变量中，Agent 命令可能读到；容器默认网络可访问外部。真实公网部署前应使用受限模型代理/短期或小配额凭据、出口 ACL（只允许批准的模型/依赖服务）、强化沙箱及审计，禁止把此版本用于未审核的任意公开仓库或私密数据。模型访问本身会发送代码上下文，请确认数据合规。
+- 当前 PR 始终为 draft，人工执行 CI/审查/合入；未开发 CI 状态轮询/自愈循环、自动合入、人工接管 UI 或跨项目/多仓扫描。
+- 只阻止部分常见控制文件修改，不等同于完整路径策略；真实仓库还应配置分支保护、CODEOWNERS 及必需检查。
+- 中断/超时可能留下远端分支、PR 或尚未回写的评论，需要人工核对；不会自动重放未知结果的写入。
+- SQLite 和单 Worker 面向验证规模；生产需增加可靠任务重试、死信、运行监控、密钥管理、项目隔离、审计和适当的数据保留策略。
+- SDK/工具依赖在镜像构建时一起解析；成功验证后固定版本和镜像 digest。未在本包制作环境执行真实 Docker 构建或模型/GitCode 联调。
+
+## 源码
+
+- app.py：Webhook HMAC 验签、事件持久化、单 Worker
+- core.py：GitCode 适配、流程状态机、Docker 调用、受控 Git 发布、SQLite
+- runner.py / runner.Dockerfile：OpenHands 执行入口，结构化答复、沙箱内 patch
+- demo.py / tests/：Mock HTTP 演示和测试
+- setup.sh / start.sh：最小化安装启动
+- .env.example / Caddyfile.example：配置模板
+
+## 官方依据
+
+- https://docs.openhands.dev/sdk/getting-started
+- https://docs.openhands.dev/sdk/guides/structured-output
+- https://docs.gitcode.com/docs/help/home/org_project/webhook/web-hook/
+- https://docs.gitcode.com/docs/help/home/org_project/webhook/webhook-stepup/issue-events/
+- https://docs.gitcode.com/docs/help/home/org_project/webhook/webhook-stepup/note-events/
+- https://docs.gitcode.com/docs/help/home/org_project/webhook/webhook-stepup/merge-request-events/
+- https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-issues-number/
+- https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-issues-number-comments/
+- https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls/
+- https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-pulls-number/
