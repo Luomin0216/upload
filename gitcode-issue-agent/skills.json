@@ -1,0 +1,17 @@
+{
+  "consult": [
+    "issue-answer",
+    "code-explanation"
+  ],
+  "plan": [
+    "triage-issue",
+    "systematic-debugging",
+    "implementation-plan"
+  ],
+  "fix": [
+    "systematic-debugging",
+    "test-driven-development",
+    "code-review",
+    "verification-before-completion"
+  ]
+}

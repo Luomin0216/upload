@@ -31,6 +31,7 @@ def main():
     except GatewayError as ex:
         raise SystemExit(str(ex)) from None
     print("ISSUE AGENT SMOKE TEST PASSED:", result.get("outcome"))
+    print("Skills loaded:", ", ".join(result.get("loaded_skills", [])) or "(none)")
     print("No comment, branch or PR was created.")
 
 

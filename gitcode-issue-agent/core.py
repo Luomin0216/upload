@@ -3,6 +3,9 @@ import hashlib, hmac, json, logging, os, re, shlex, shutil, sqlite3, subprocess,
 from pathlib import Path
 from urllib.parse import quote, urlencode
 from dotenv import load_dotenv
+from skill_profiles import SkillProfileError, snapshot_profile
+from comment_renderer import (render_answer, render_clarify, render_plan, render_blocked,
+                              render_pr_created, render_merged)
 load_dotenv()
 logger=logging.getLogger("uvicorn.error")
 PROJECT_RE = re.compile(r"^[\w.-]+/[\w.-]+$", re.ASCII)
@@ -312,16 +315,32 @@ class AgentRunner:
             return {"outcome":"implemented","reply":"【MOCK】修复演示结果（并未执行真实代码或测试）。","verification":"模拟结果，未真实验证","patch":"mock","base_sha":"mock","branch":"ai/issue-"+issue}
         with tempfile.TemporaryDirectory(prefix="issue-agent-") as tmp:
             root=Path(tmp); repo=root/"repo"
+            skills_enabled=env("SKILLS_ENABLED","1").strip()
+            if skills_enabled not in {"0","1"}:
+                raise GatewayError("SKILLS_ENABLED must be 0 or 1")
+            profile = None
+            skill_mount = root / "skills"
+            if skills_enabled == "1":
+                try:
+                    profile = snapshot_profile(mode, skill_mount)
+                except SkillProfileError as ex:
+                    raise GatewayError(str(ex)) from None
+                logger.info("Issue %s#%s phase=skills_selected mode=%s skills=%s profile_sha=%s",
+                            p, issue, mode, ",".join(profile["names"]), profile["sha256"][:12])
+            else:
+                logger.info("Issue %s#%s phase=skills_disabled", p, issue)
             logger.info("Issue %s#%s phase=clone_repository mode=%s", p, issue, mode)
             run_git(root,"clone","--depth","1","--single-branch","--branch",env("BASE_BRANCH","main"),git_remote(p),str(repo),auth=True)
             actual=run_git(repo,"rev-parse","HEAD").decode().strip()
             logger.info("Issue %s#%s phase=repository_ready", p, issue)
             if base_sha and actual!=base_sha: return {"outcome":"blocked","reply":"目标分支已更新，请重新生成并确认方案。","base_sha":actual}
             bundle=root/"source.tar"; bundle.write_bytes(run_git(repo,"archive","--format=tar","HEAD"))
-            req=root/"request.json"; req.write_text(json.dumps({"mode":mode,**context},ensure_ascii=False))
+            req=root/"request.json"; req.write_text(json.dumps({"mode":mode,**context,"skill_profile":profile},ensure_ascii=False))
             for f in [bundle,req]: f.chmod(0o644)
             name="issue-agent-"+uuid.uuid4().hex[:12]
             docker=["docker","run","--rm","--name",name,"--cpus=2","--memory=3g","--pids-limit=256","--cap-drop=ALL","--security-opt=no-new-privileges","--read-only","--tmpfs","/tmp:rw,exec,nosuid,size=2g","--mount",f"type=bind,src={bundle},dst=/input/source.tar,readonly","--mount",f"type=bind,src={req},dst=/input/request.json,readonly"]
+            if profile is not None:
+                docker.extend(["--mount",f"type=bind,src={skill_mount},dst=/opt/issue-skills,readonly"])
             for k in ["LLM_MODEL","LLM_API_KEY","LLM_BASE_URL"]: docker.extend(["-e",k])
             docker.append(env("AGENT_IMAGE","gitcode-issue-agent-runner:local"))
             logger.info("Issue %s#%s phase=agent_running container=%s", p, issue, name)
@@ -335,6 +354,11 @@ class AgentRunner:
                     raise ValueError("result is not an object")
             except (ValueError, UnicodeError):
                 raise GatewayError("Agent returned invalid structured JSON; " + save_agent_diagnostic(name, raw)) from None
+            acknowledged = result.pop("loaded_skills", None)
+            if profile is not None and acknowledged != profile["names"]:
+                raise GatewayError("Agent did not acknowledge the selected Skill profile; update runner image; " + save_agent_diagnostic(name, raw))
+            # Only trusted gateway-selected names go into the Issue comment.
+            result["loaded_skills"] = profile["names"] if profile is not None else []
             logger.info("Issue %s#%s phase=agent_result_ready", p, issue)
             result["base_sha"] = actual
             if mode=="fix" and result.get("outcome")=="implemented":
@@ -381,7 +405,7 @@ class Workflow:
         if e["kind"]=="merged":
             job=self.db.by_pr(p,e["pr"])
             if job and job["state"]!="done" and self.api.merged(p,e["pr"]):
-                self.api.comment(p,job["issue"],f"✅ 已确认 PR #{e['pr']} 合入。修复闭环完成；Issue 是否关闭以仓库设置及关联关系为准。")
+                self.api.comment(p,job["issue"],render_merged(e["pr"]))
                 self.db.save(p,job["issue"],state="done")
             else: logger.info("Merge event ignored reason=no_pending_confirmed_merge")
             return
@@ -442,14 +466,14 @@ class Workflow:
             r=self.runner.execute(p,mode,context,base_sha=job["base_sha"],issue=i)
             if r.get("outcome")!="implemented" or not r.get("branch"):
                 self.db.save(p,i,state="needs_info",mode="plan")
-                self.api.comment(p,i,"修复未完成："+str(r.get("reply","请人工检查"))+"\n可回复 "+mention+" /plan 重新制定方案。")
+                self.api.comment(p,i,render_blocked(r,mention))
                 return
             self.db.save(p,i,state="publishing")
             description=f"关联 Issue #{i}\n\n已批准方案：\n{job['plan']}\n\nAgent 报告（未经独立核验）：\n{r.get('reply','')}\n\n验证：\n{r.get('verification','未提供')}\n\n请以正式 CI 与人工评审为准。"
             pr=self.api.create_pr(p,i,r["branch"],description)
             number=safe_number(pr["number"])
             self.db.save(p,i,state="waiting_merge",pr=number,mode="plan")
-            self.api.comment(p,i,f"已创建草稿 PR #{number}：{pr.get('html_url',pr.get('web_url',''))}\n{r.get('reply','')}\nAgent 自报验证：{r.get('verification','未提供')}\n请等待 CI 与维护者评审、合入。")
+            self.api.comment(p,i,render_pr_created(r,number,pr.get("html_url",pr.get("web_url",""))))
             return
         self.db.save(p,i,state="analyzing",mode=mode)
         logger.info("Issue %s#%s phase=analyzing mode=%s", p, i, mode)
@@ -458,10 +482,10 @@ class Workflow:
             fingerprint=sha(json.dumps(context,sort_keys=True,ensure_ascii=False)+r["plan"]+r["base_sha"])[:12]
             self.db.save(p,i,state="waiting_approval",mode="plan",plan=r["plan"],plan_id=fingerprint,base_sha=r["base_sha"],
                          issue_hash=sha(str(issue.get("title"))+"\n"+str(issue.get("body"))))
-            self.api.comment(p,i,f"**待确认方案**\n{r['reply']}\n\n{r['plan']}\n\n维护者确认：`{mention} /fix {fingerprint}`")
+            self.api.comment(p,i,render_plan(r,mention,fingerprint))
         elif r.get("outcome")=="clarify" or mode=="plan":
             self.db.save(p,i,state="needs_info",mode=mode)
-            self.api.comment(p,i,"**待补充信息**\n"+str(r.get("reply","请补充描述"))+"\n请 @机器人 继续回复。")
+            self.api.comment(p,i,render_clarify(r,mention))
         else:
             self.db.save(p,i,state="answered",mode="consult")
-            self.api.comment(p,i,str(r.get("reply","未生成有效解答"))+f"\n如确认是缺陷，可回复 `{mention} /plan` 转入修复作业。")
+            self.api.comment(p,i,render_answer(r,mention))

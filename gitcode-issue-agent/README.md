@@ -103,6 +103,46 @@ GITCODE_SSH_KEY=~/.ssh/gitcode-issue-agent
 
 检查 GitCode WebHook 投递记录，预期 202。注意真实平台的 Hook 字段/签名、Git clone 权限及 PR API 参数需实际联调。
 
+## Skill Profile（可热更新的阶段技能）
+
+本版本通过 OpenHands 原生 `load_skills_from_dir()` 读取标准 `SKILL.md`，并将部署者为当前模式选定的文本技能转换为 always-active `AgentContext`，不依赖不稳定的关键词命中或模型主动调用。禁用公共技能自动加载，不增加 CLI/MCP、执行权限和 FinishTool schema 字段。
+
+`skills.json` 负责维护三个 Profile：
+
+| 模式 | 配置的 Skill |
+| --- | --- |
+| consult | issue-answer, code-explanation |
+| plan | triage-issue, systematic-debugging, implementation-plan |
+| fix | systematic-debugging, test-driven-development, code-review, verification-before-completion |
+
+`.venv/bin/python skill_profiles.py` 可预览名称和当前内容摘要哈希。在每个真实任务启动时，仅把对应 Profile 的文本技能复制到临时目录并通过只读 Docker mount 提供给 Runner；运行中的任务不受磁盘修改影响。Runner 使用 SDK 加载并确认名称，网关校验确认信息后才能回写结果。旧镜像不确认技能配置时会明确失败而不是假装加载。日志 `phase=skills_selected` 显示选择结果和内容 hash；最终评论显示真实确认的 Skill 名称（不是声称模型一定遵守了每条指令）。
+
+### 初次部署或升级
+
+确保没有正在运行的 Agent 任务后更新源码。沿用现有镜像中的 SDK 和工具依赖，只覆盖 Runner：
+
+```sh
+git pull --ff-only
+printf 'FROM gitcode-issue-agent-runner:local\nCOPY runner.py /opt/runner.py\n' | docker build --pull=false -f - -t gitcode-issue-agent-runner:local .
+.venv/bin/python smoke_skills.py
+```
+
+如 `AGENT_IMAGE` 使用其他镜像名，将命令中两处镜像名改为相同值。上述离线测试对三个 Profile 使用本机镜像内实际 SDK 解析/构造 AgentContext，不调用模型，也不访问 GitCode。通过后重启后台 Uvicorn（保持原端口和 .env），再用 `.venv/bin/python smoke_issue_agent.py --issue 4` （替换编号）验证现有 Issue，或发新评论触发正式链路。
+
+以后只修改 `skills.json` 或 `skills/<name>/SKILL.md`，下一次任务自动读取，无需重启服务或重建镜像。若需临时恢复无 Skill 模式，在 .env 中设置 `SKILLS_ENABLED=0` 后重启服务。不要在未核对远端写入的情况下重放失败的 fix 事件。
+
+### 文章来源与边界
+
+内置四类内容（咨询/代码解释、方案、澄清、修复与验证）为本项目自行编写的中文文本；下述外部公开 Skill 仅提供方法参考，已针对现有 GitCode 网关、作业阶段和审批限制重新组织，不是原版复制安装：
+
+- triage-issue：参考 [Warp oz-for-oss](https://github.com/warpdotdev/oz-for-oss/tree/main/.agents/skills/triage-issue) 的证据驱动澄清与结构化分诊。
+- systematic-debugging、test-driven-development、verification-before-completion：参考 [Superpowers](https://github.com/obra/superpowers/tree/main/skills) 的证据驱动定位、先验证再修复、交付前确认方法。
+- code-review：参考 [OpenHands 官方 code-review](https://github.com/OpenHands/extensions/tree/main/skills/code-review) 的可证明问题判定原则。
+
+首次接入仅支持人工审核的文本 `SKILL.md`，不加载项目仓中自行提供的技能，不自动拉取公网市场，不执行 Skill 包脚本或动态 shell 插值，不处理 references/assets 等多文件依赖。添加文本技能时核对来源、许可证、内容及权限，并在 skills.json 显式选择，之后执行离线测试。原有模型调用与沙箱限制不变。标准 Skill 的按需加载与安装更新 API 可在后续增加，现阶段采用版本化的本地文本配置以保证阶段可控。
+
+咨询、澄清、方案确认、PR 已创建及合入评论使用统一 Markdown 布局，保留原有 Result schema、审批指令和人工 CI/评审控制。验证结论仍为 Agent 自报，未独立核验；不将“加载 Skill”误认为 Agent 内容正确或安全。
+
 ## 5. 真机验收建议
 
 1. 白名单测试用户创建咨询 Issue，收到代码/文档依据的回复。
