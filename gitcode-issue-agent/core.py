@@ -566,6 +566,8 @@ class Workflow:
         logger.info("Issue %s#%s phase=read_issue mode=%s", p, i, mode)
         issue=self.api.issue(p,i)
         if issue.get("state") in {"closed","close"}:
+            if e.get("origin")=="workbench":
+                raise GatewayError("Issue closed before execution; no new comment posted")
             logger.info("Issue %s#%s ignored reason=issue_closed", p, i)
             return
         logger.info("Issue %s#%s phase=read_comments", p, i)
@@ -580,7 +582,15 @@ class Workflow:
         context={"title":str(issue.get("title",""))[:4000],"body":str(issue.get("body",""))[:16000],
                  "comments":[{"author":(c.get("user") or {}).get("login",""),"body":str(c.get("body",""))[:2000]} for c in comments[:40]],
                  "latest":e.get("text","")[:4000],"approved_plan":job["plan"] if job and mode=="fix" else ""}
+        # Publish only the explicitly reviewed text. Private workspace history never enters this event.
+        if e.get("origin")=="workbench" and mode=="plan" and e.get("public_note"):
+            note=e["public_note"].strip()
+            fence="`"*(max([2]+[len(x) for x in re.findall(r"`+",note)])+1)
+            heading="补充修复信息" if job and job["mode"]=="plan" else "发起修复分析"
+            self.api.comment(p,i,f"### {heading} · AI 工作台\n\n操作人 `{actor}`\n\n{fence}text\n{note}\n{fence}\n\n正在核对问题与验收条件，确认方案后才会改动代码。")
         if mode=="fix":
+            if e.get("origin")=="workbench":
+                self.api.comment(p,i,f"### 修复方案已确认 · AI 工作台\n\n`{actor}` 已批准方案 `{job['plan_id']}`，开始修复与验证。创建 PR 后仍需人工检视。")
             self.db.save(p,i,state="fixing")
             r=self.runner.execute(p,mode,context,base_sha=job["base_sha"],issue=i,
                                   authorize_write=lambda phase: self.require_fix_permission(p,actor,phase))

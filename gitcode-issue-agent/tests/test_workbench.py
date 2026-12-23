@@ -173,3 +173,38 @@ class WorkbenchTest(unittest.TestCase):
         for link in (raw,"https://github.com/org/repo/tree/main/example/",
                      "https://github.com/org/repo/blob/main/example/SKILL.md"):
             self.assertEqual(source_url(link),raw)
+
+    def test_private_to_repair_and_hook(self):
+        private=self.send(text="私密讨论 #13").json()["task"]
+        self.run_next()
+        self.assertEqual(self.client.get("/workbench/api/tasks/"+private).json()["reference"],"13")
+        self.assertEqual(self.send("repair_preview","13").json()["issue"],"13")
+        self.assertEqual(self.db.status()["outbox"],[])
+        nonce=uuid.uuid4().hex
+        for _ in range(2):
+            self.assertEqual(self.send("plan","13",text="公开验收条件",publish=True,nonce=nonce).status_code,202)
+        self.run_next()
+        self.assertIsNone(self.db.claim())
+        out=self.db.status()["outbox"]
+        self.assertEqual(len(out),2)
+        self.assertIn("公开验收条件",out[0]["body"])
+        self.assertNotIn("私密讨论",str(out))
+        self.flow.process(dict(project=self.p,actor="bot",kind="note",issue="13",text=out[0]["body"]))
+        self.assertEqual(len(self.db.status()["outbox"]),2)
+        self.flow.process(dict(project=self.p,actor="bob",kind="note",issue="13",text="@bot 调整范围"))
+        plan=self.db.job(self.p,"13")["plan_id"]
+        self.send("approve","13",plan=plan)
+        self.run_next()
+        self.assertIn(plan,self.db.status()["outbox"][-2]["body"])
+        self.assertEqual(self.db.job(self.p,"13")["state"],"waiting_merge")
+        self.flow.process(dict(kind="merged",project=self.p,pr="128"))
+        self.assertEqual(self.db.job(self.p,"13")["state"],"done")
+
+    def test_sync_controls(self):
+        self.assertEqual(self.send("ask",text="private",publish=True).status_code,400)
+        with patch.object(self.flow.api,"issue",return_value={"title":"closed","state":"closed"}):
+            self.assertEqual(self.send("repair_preview","13").status_code,409)
+        self.send("plan","13",text="不公开原文")
+        self.run_next()
+        self.assertEqual(len(self.db.status()["outbox"]),1)
+        self.assertNotIn("不公开原文",str(self.db.status()["outbox"]))

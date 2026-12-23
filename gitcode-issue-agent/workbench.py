@@ -21,8 +21,9 @@ PREFIX = "/workbench"
 
 class Action(BaseModel):
     task: str = Field(default="", max_length=40)
-    action: str = Field(pattern="^(ask|plan|approve|skill_preview|skill_install|skill_disable|skill_enable|skill_remove)$")
+    action: str = Field(pattern="^(ask|plan|approve|repair_preview|skill_preview|skill_install|skill_disable|skill_enable|skill_remove)$")
     text: str = Field(default="", max_length=3500)
+    publish: bool = False
     plan: str = Field(default="", max_length=12)
     nonce: str = Field(pattern="^[a-f0-9-]{16,64}$")
 
@@ -193,10 +194,14 @@ def install(app, db, flow, mock):
             rows=c.execute("SELECT author,body,created FROM wb_history WHERE project=? AND issue=? ORDER BY id DESC LIMIT 100",(project,task)).fetchall()
             phases=c.execute("SELECT phase,created FROM wb_progress WHERE project=? AND issue=? ORDER BY id DESC LIMIT 35",(project,task)).fetchall()
             old=c.execute("SELECT body FROM outbox WHERE project=? AND issue=? ORDER BY id DESC LIMIT 50",(project,task)).fetchall()
+            ref=c.execute("""SELECT json_extract(payload,'$.reference') FROM events
+                WHERE json_extract(payload,'$.project')=? AND json_extract(payload,'$.issue')=?
+                AND json_extract(payload,'$.actor')=? AND state='done'
+                ORDER BY rowid DESC LIMIT 1""",(project,task,actor)).fetchone()
         job=db.job(project,task) or {}
         messages=[dict(r) for r in reversed(rows)]
         seen={r["body"] for r in messages if r["author"]=="Agent"}
-        return dict(phases=[dict(r) for r in reversed(phases)],plan=job.get("plan",""),plan_id=job.get("plan_id",""),
+        return dict(reference=ref[0] if ref else None,phases=[dict(r) for r in reversed(phases)],plan=job.get("plan",""),plan_id=job.get("plan_id",""),
             messages=[dict(author="Agent",body=r["body"]) for r in reversed(old) if r["body"] not in seen]+messages)
 
     @app.post(PREFIX+"/api/actions",status_code=202)
@@ -211,6 +216,21 @@ def install(app, db, flow, mock):
         if not re.fullmatch(r"[1-9][0-9]{0,15}|w-[0-9a-f]{24}",i):
             raise HTTPException(400,"Issue 编号不正确")
         job=db.job(project,i) or {}
+        if a.action=="repair_preview":
+            if private:
+                raise HTTPException(400,"请先指定 GitCode Issue 编号")
+            check("plan")
+            if job.get("state") in ("fixing","publishing","waiting_merge","done"):
+                raise HTTPException(409,"该 Issue 已在修复或已提交 PR，请查看关联任务")
+            try:
+                info=flow.api.issue(project,i)
+            except GatewayError:
+                raise HTTPException(409,"无法读取 Issue，请检查编号和权限")
+            if not isinstance(info,dict) or not info.get("title") or info.get("state") in ("closed","close"):
+                raise HTTPException(409,"Issue 不存在或已关闭")
+            return dict(issue=i,title=str(info["title"])[:200],project=project)
+        if a.publish and (private or a.action not in ("plan","ask")):
+            raise HTTPException(400,"只允许同步关联 Issue 的请求")
         if a.action!="approve" and not a.text.strip():
             raise HTTPException(400,"请填写任务内容")
         if private and a.action!="ask":
@@ -229,6 +249,8 @@ def install(app, db, flow, mock):
                 "/fix "+a.plan if a.action=="approve" else ("/plan " if a.action=="plan" else "")+text)
         event=dict(project=project,actor=actor,issue=i,kind="workspace" if private else "note",
                    text=text,origin="workbench")
+        if a.publish:
+            event["public_note"]=a.text.strip()
         with db.conn() as c:
             c.execute("BEGIN IMMEDIATE")
             key=project+":web:"+actor+":"+a.nonce
