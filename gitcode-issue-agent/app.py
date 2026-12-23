@@ -1,16 +1,18 @@
-import asyncio, json, re, threading, time
+import asyncio, json, logging, re, threading, time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException
-from core import DB, GitCode, AgentRunner, Workflow, env, users, normalize, signature_valid, sha, PROJECT_RE
+from core import DB, GitCode, AgentRunner, Workflow, env, users, normalize, signature_valid, sha, PROJECT_RE, GatewayError, git_protocol, ssh_key_path
 
 mock=env("MODE","mock")=="mock"
 if env("MODE","mock") not in {"mock","real"}: raise RuntimeError("MODE must be mock or real")
 secret=env("WEBHOOK_SECRET")
 if len(secret)<32 or secret.startswith("replace-"): raise RuntimeError("Set a random WEBHOOK_SECRET (at least 32 characters)")
 if not mock:
-    for k in ["PROJECT","BASE_BRANCH","BOT_LOGIN","GITCODE_TOKEN","GITCODE_GIT_USER","LLM_API_KEY","LLM_BASE_URL","LLM_MODEL","TRIGGER_USERS","APPROVER_USERS"]:
+    for k in ["PROJECT","BASE_BRANCH","BOT_LOGIN","GITCODE_TOKEN","LLM_API_KEY","LLM_BASE_URL","LLM_MODEL","TRIGGER_USERS","APPROVER_USERS"]:
         if not env(k): raise RuntimeError("Missing "+k)
+    if git_protocol()=="https" and not env("GITCODE_GIT_USER"): raise RuntimeError("Missing GITCODE_GIT_USER")
+    if git_protocol()=="ssh": ssh_key_path()
     if not PROJECT_RE.fullmatch(env("PROJECT")): raise RuntimeError("Invalid PROJECT")
     if not re.fullmatch(r"[a-zA-Z0-9_.][a-zA-Z0-9_./-]*",env("BASE_BRANCH")): raise RuntimeError("Invalid BASE_BRANCH")
 db=DB(Path(env("DATA_DIR","./data"))/"state.db")
@@ -24,6 +26,10 @@ def worker():
         if not row:
             stop.wait(.25); continue
         try: workflow.process(json.loads(row["payload"])); db.finish(row["id"])
+        except GatewayError as ex:
+            # Only explicitly sanitized, gateway-owned diagnostic messages are persisted.
+            db.finish(row["id"],str(ex))
+            logging.getLogger("uvicorn.error").warning("Workflow failed: %s", ex)
         except Exception as ex:
             # Don't leak tokens, URLs or raw model/tool logs.
             db.finish(row["id"],type(ex).__name__+": execution failed; inspect local configuration and reconcile any writes")

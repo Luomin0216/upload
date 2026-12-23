@@ -63,7 +63,7 @@ DATA_DIR=./data-real
 ```
 建议完成镜像构建及模型配置后，先单独执行 `.venv/bin/python smoke_agent.py`，该测试不调用 GitCode，在独立 Docker 容器中修复模拟缺陷并在新的无网络沙箱内验证补丁。
 
-LLM_MODEL 使用 LiteLLM provider/model 形式，模型必须支持可靠的工具调用。若模型 API 只支持文本对话，OpenHands Agent 无法正常执行。实际 Git HTTPS 认证格式请由你的 GitCode 项目账号验证，本实现基于用户名+PAT Basic HTTP header。GitCode 业务操作在可信网关中通过 CLI 执行，不再用 Python HTTP 客户端直接请求平台。CLI 仅获得机器人 PAT、在干净的临时配置目录执行、无交互且禁用更新检查；不会修改 Agent 沙箱。读取 Issue/评论/PR 状态和创建带 Issue 关联的草稿 PR 使用 CLI 的 `gitcode api`（保留原始 JSON 和关联参数），评论使用 `gitcode issue comment`。CLI 底层仍依赖平台接口权限，不能绕过 403。
+LLM_MODEL 使用 LiteLLM provider/model 形式，模型必须支持可靠的工具调用。若模型 API 只支持文本对话，OpenHands Agent 无法正常执行。Git 默认使用 HTTPS（用户名+PAT Basic HTTP header），也可选择 SSH。GitCode 业务操作在可信网关中通过 CLI 执行，不再用 Python HTTP 客户端直接请求平台。CLI 仅获得机器人 PAT、在干净的临时配置目录执行、无交互且禁用更新检查；不会修改 Agent 沙箱。读取 Issue/评论/PR 状态和创建带 Issue 关联的草稿 PR 使用 CLI 的 `gitcode api`（保留原始 JSON 和关联参数），评论使用 `gitcode issue comment`。CLI 底层仍依赖平台接口权限，不能绕过 403。
 
 ### 安装 GitCode CLI 并只读联调
 
@@ -74,6 +74,21 @@ LLM_MODEL 使用 LiteLLM provider/model 形式，模型必须支持可靠的工�
 ```
 
 将 Issue 编号换成实际值；脚本自动从 .env 读取机器人 Token，依次检查账号、仓库、Issue 和评论。无需执行 CLI 登录。该 CLI 为开源社区项目 https://gitcode.com/gitcode-cli/cli ，非平台官方发布的客户端。可设置 `GITCODE_CLI` 指向已安装的同版本可执行文件。
+
+### 可选：Git 使用 SSH 认证
+
+如果 HTTPS Git 请求失败，可为独立机器人账号配置官方支持的 SSH 公钥（https://docs.gitcode.com/docs/help/home/user_center/security_management/ssh/）。CLI 仍然使用 GITCODE_TOKEN。将专用私钥保存在宿主机，权限 0600，确认官方主机指纹并写入 known_hosts 后配置：
+
+```dotenv
+GITCODE_GIT_PROTOCOL=ssh
+GITCODE_SSH_KEY=~/.ssh/gitcode-issue-agent
+```
+
+```sh
+.venv/bin/python smoke_git_transport.py
+```
+
+这只检查目标分支是否可读取，不会修改仓库。密钥不进入 Agent 沙箱，启用严格主机身份验证；如果密钥使用密码短语，启动服务的用户必须拥有可用的 SSH agent 会话。正式环境应使用受管密钥。失败后的真实状态需先核对，不自动重放未知结果的写入。
 
 真实数据必须分离于 Mock 数据。重启 ./start.sh，确认 curl http://127.0.0.1:8000/health 返回 real。
 
@@ -98,7 +113,7 @@ LLM_MODEL 使用 LiteLLM provider/model 形式，模型必须支持可靠的工�
 6. 维护者在 GitCode 将草稿标记就绪、正常评审合入；等待 Hook 后确认 Issue 回写完成，检查关联 Issue 关闭行为。
 7. 重投相同 Hook 不重复触发；篡改签名返回 401；非白名单事件不执行。
 
-测试失败可用 .venv/bin/python show_state.py 在宿主机查看 SQLite 队列/作业/评论记录（原始事件含用户信息，不得公开）。日志错误刻意不输出 API URL、凭据和原始模型日志。
+测试失败可用 .venv/bin/python show_state.py 在宿主机查看 SQLite 队列/作业/评论记录（原始事件含用户信息，不得公开）。日志错误仅保留可信网关生成的安全诊断（例如 Git clone、SSH 认证、HTTP 状态码），刻意不输出凭据和原始模型/工具输出。
 
 ## 6. 安全与限制（MVP，不是生产方案）
 

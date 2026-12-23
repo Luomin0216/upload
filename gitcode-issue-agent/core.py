@@ -1,5 +1,5 @@
 """Trusted gateway; all remote writes are performed here, not by Agent."""
-import hashlib, hmac, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, uuid
+import hashlib, hmac, json, os, re, shlex, shutil, sqlite3, subprocess, sys, tempfile, uuid
 from pathlib import Path
 from urllib.parse import quote, urlencode
 from dotenv import load_dotenv
@@ -12,6 +12,9 @@ def safe_number(v):
     v=str(v)
     if not DIGITS.fullmatch(v): raise ValueError("invalid issue or PR number")
     return v
+class GatewayError(RuntimeError):
+    """Only controlled, credential-free diagnostic messages may use this type."""
+
 def sha(text): return hashlib.sha256(text.encode()).hexdigest()
 def signature_valid(body, headers, secret):
     sig=headers.get("x-gitcode-signature-256","")
@@ -90,12 +93,12 @@ class GitCode:
         local = Path(sys.executable).parent / "gitcode"
         path = shutil.which(configured) if configured else (str(local) if local.is_file() and os.access(local, os.X_OK) else shutil.which("gitcode"))
         if not path:
-            raise RuntimeError("GitCode CLI not installed: install gitcode-cli==0.12.0 in .venv")
+            raise GatewayError("GitCode CLI not installed: install gitcode-cli==0.12.0 in .venv")
         return os.path.abspath(path)
 
     def run(self, args, operation, data=None):
         if not self.token:
-            raise RuntimeError("GITCODE_TOKEN is missing")
+            raise GatewayError("GITCODE_TOKEN is missing")
         # No shell, no ambient model keys, no cached CLI account or repository config.
         # Credentials travel only in the process environment; body goes through stdin.
         cmd = [self.executable(), "--no-interactive", "--no-update-check", *args]
@@ -107,7 +110,7 @@ class GitCode:
                 result = subprocess.run(cmd, cwd=work, env=clean, input=data or b"",
                                         capture_output=True, timeout=60, check=False)
             except (subprocess.SubprocessError, OSError):
-                raise RuntimeError(f"GitCode CLI {operation} failed or timed out; verify remote state before retrying") from None
+                raise GatewayError(f"GitCode CLI {operation} failed or timed out; verify remote state before retrying") from None
         if result.returncode:
             # CLI stderr may contain a URL, token or response body. Never propagate it verbatim.
             raw = result.stderr.decode("utf-8", "replace")
@@ -116,11 +119,11 @@ class GitCode:
             detail = f"HTTP {code}" if code else f"exit {result.returncode}"
             if result.returncode == 4 and not code:
                 detail += " (authentication/authorization failure)"
-            raise RuntimeError(f"GitCode CLI {operation} failed: {detail}; verify remote state before retrying")
+            raise GatewayError(f"GitCode CLI {operation} failed: {detail}; verify remote state before retrying")
         try:
             return json.loads(result.stdout) if result.stdout.strip() else {}
         except (ValueError, UnicodeError):
-            raise RuntimeError(f"GitCode CLI {operation} returned invalid JSON; verify remote state before retrying") from None
+            raise GatewayError(f"GitCode CLI {operation} returned invalid JSON; verify remote state before retrying") from None
 
     def call(self, method, path, body=None, params=None):
         # Generic CLI command preserves native JSON fields and issue-linked draft PR options.
@@ -169,20 +172,80 @@ class GitCode:
     def merged(self, p, pr):
         return self.mock or self.call("GET", self.repo(p) + "/pulls/" + safe_number(pr)).get("state") == "merged"
 
-def run_git(cwd,*args,auth=False,**kwargs):
-    e=dict(os.environ)
+def git_protocol():
+    protocol = env("GITCODE_GIT_PROTOCOL", "https").lower()
+    if protocol not in {"https", "ssh"}:
+        raise GatewayError("GITCODE_GIT_PROTOCOL must be https or ssh")
+    return protocol
+
+def git_remote(project):
+    if not PROJECT_RE.fullmatch(project):
+        raise GatewayError("Invalid GitCode project")
+    if git_protocol() == "ssh":
+        return "git@gitcode.com:" + project + ".git"
+    return "https://gitcode.com/" + project + ".git"
+
+def ssh_key_path():
+    path = Path(env("GITCODE_SSH_KEY", "~/.ssh/gitcode-issue-agent")).expanduser().resolve()
+    if not path.is_file() or not os.access(path, os.R_OK):
+        raise GatewayError("GitCode SSH private key is missing or unreadable")
+    if path.stat().st_mode & 0o077:
+        raise GatewayError("GitCode SSH private key permissions must be 0600 or stricter")
+    return path
+
+def git_error_detail(exc):
+    # Never include Git stderr, URL, remote responses or credentials verbatim.
+    raw = (exc.stderr or b"").decode("utf-8", "replace").lower()
+    status = re.search(r"(?:returned error:|http(?: status)?[: ]+)\s*([45]\d\d)", raw)
+    if status:
+        return "HTTP " + status.group(1)
+    for needles, label in [
+        (("permission denied (publickey)",), "SSH public key rejected"),
+        (("host key verification failed", "remote host identification has changed"), "SSH host identity verification failed"),
+        (("authentication failed", "could not read username", "could not read password"), "HTTPS authentication failed"),
+        (("could not resolve host", "could not resolve hostname"), "DNS resolution failed"),
+        (("connection timed out", "operation timed out", "failed to connect"), "network connection failed or timed out"),
+        (("connection refused",), "network connection refused"),
+        (("remote branch", "couldn't find remote ref", "not found in upstream"), "target branch/ref not found"),
+    ]:
+        if any(x in raw for x in needles):
+            return label
+    if exc.returncode == 2:
+        return "exit 2 (requested ref may not exist)"
+    return "exit " + str(exc.returncode)
+
+def run_git(cwd, *args, auth=False, **kwargs):
+    e = dict(os.environ)
     # Do not inherit user git config or allow repository hooks to execute.
-    e.update(GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL="/dev/null",GIT_TERMINAL_PROMPT="0")
-    e.pop("GIT_CONFIG_COUNT",None)
-    cmd=["git","-c","core.hooksPath=/dev/null","-c","protocol.file.allow=never"]
-    if auth:
+    e.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
+    for key in list(e):
+        if key.startswith(("GIT_CONFIG_", "GIT_TRACE")) and key not in {"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"}:
+            e.pop(key, None)
+    for key in ("GIT_SSH_COMMAND", "GIT_SSH", "GIT_CURL_VERBOSE", "GIT_SSL_NO_VERIFY"):
+        e.pop(key, None)
+    cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=never"]
+    protocol = git_protocol() if auth else None
+    if protocol == "https":
         import base64
-        cred=base64.b64encode(f'{env("GITCODE_GIT_USER")}:{env("GITCODE_TOKEN")}'.encode()).decode()
-        e.update(GIT_CONFIG_COUNT="1",GIT_CONFIG_KEY_0="http.https://gitcode.com/.extraHeader",GIT_CONFIG_VALUE_0="Authorization: Basic "+cred)
+        cred = base64.b64encode(f'{env("GITCODE_GIT_USER")}:{env("GITCODE_TOKEN")}'.encode()).decode()
+        e.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://gitcode.com/.extraHeader",
+                 GIT_CONFIG_VALUE_0="Authorization: Basic " + cred)
+    elif protocol == "ssh":
+        # Explicit key, trusted known_hosts; never pass SSH key or paths to Agent containers.
+        key = ssh_key_path()
+        e["GIT_SSH_COMMAND"] = shlex.join([
+            "ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15", "-i", str(key),
+        ])
+    op = args[0] if args and args[0] in {"clone","ls-remote","push","rev-parse","archive","apply","diff","checkout"} else "commit"
     try:
-        return subprocess.check_output(cmd+list(args),cwd=cwd,env=e,stderr=subprocess.DEVNULL,timeout=120,**kwargs)
-    except (subprocess.SubprocessError,OSError):
-        raise RuntimeError("Git operation failed; check permissions, branch and remote state") from None
+        return subprocess.check_output(cmd + list(args), cwd=cwd, env=e, stderr=subprocess.PIPE, timeout=120, **kwargs)
+    except subprocess.CalledProcessError as ex:
+        raise GatewayError(f"Git {op} ({protocol or 'local'}) failed: {git_error_detail(ex)}; verify permissions, branch and remote state") from None
+    except subprocess.TimeoutExpired:
+        raise GatewayError(f"Git {op} ({protocol or 'local'}) timed out") from None
+    except OSError:
+        raise GatewayError(f"Git {op} ({protocol or 'local'}) failed to start") from None
 
 class AgentRunner:
     def __init__(self,mock): self.mock=mock
@@ -195,7 +258,7 @@ class AgentRunner:
             return {"outcome":"implemented","reply":"【MOCK】修复演示结果（并未执行真实代码或测试）。","verification":"模拟结果，未真实验证","patch":"mock","base_sha":"mock","branch":"ai/issue-"+issue}
         with tempfile.TemporaryDirectory(prefix="issue-agent-") as tmp:
             root=Path(tmp); repo=root/"repo"
-            run_git(root,"clone","--depth","1","--single-branch","--branch",env("BASE_BRANCH","main"),"https://gitcode.com/"+p+".git",str(repo),auth=True)
+            run_git(root,"clone","--depth","1","--single-branch","--branch",env("BASE_BRANCH","main"),git_remote(p),str(repo),auth=True)
             actual=run_git(repo,"rev-parse","HEAD").decode().strip()
             if base_sha and actual!=base_sha: return {"outcome":"blocked","reply":"目标分支已更新，请重新生成并确认方案。","base_sha":actual}
             bundle=root/"source.tar"; bundle.write_bytes(run_git(repo,"archive","--format=tar","HEAD"))
@@ -208,27 +271,27 @@ class AgentRunner:
             try:
                 raw=subprocess.check_output(docker,stderr=subprocess.DEVNULL,timeout=int(env("AGENT_TIMEOUT","600")))
             except (subprocess.SubprocessError,OSError):
-                raise RuntimeError("Agent sandbox failed or timed out; check model, image and limits") from None
+                raise GatewayError("Agent sandbox failed or timed out; check model, image and limits") from None
             finally:
                 subprocess.run(["docker","rm","-f",name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False)
             lines=[x for x in raw.splitlines() if x.startswith(b"ISSUE_AGENT_RESULT=")]
-            if not lines: raise RuntimeError("Agent returned no structured result")
+            if not lines: raise GatewayError("Agent returned no structured result")
             result=json.loads(lines[-1].split(b"=",1)[1]); result["base_sha"]=actual
             if mode=="fix" and result.get("outcome")=="implemented":
                 patch=result.get("patch","").encode("utf-8","surrogateescape")
                 if not patch: return {"outcome":"blocked","reply":"未发现代码变更，未创建 PR。","base_sha":actual}
-                if len(patch)>2_000_000: raise RuntimeError("patch too large")
+                if len(patch)>2_000_000: raise GatewayError("patch too large")
                 # Git applies patch to the clean trusted clone, not the Agent's git directory.
                 run_git(repo,"apply","--check","--index",input=patch)
                 run_git(repo,"apply","--index",input=patch)
                 changed=run_git(repo,"diff","--cached","--name-only","-z").decode().split("\0")
                 # Block obvious control-plane files; repository policy remains authoritative.
                 if any(x.startswith((".git/",".github/",".gitcode/",".atomgit/",".gitee/",".gitlab/")) or x in [".gitmodules","AGENTS.md",".gitlab-ci.yml"] for x in changed):
-                    raise RuntimeError("patch modifies restricted control files; manual review required")
+                    raise GatewayError("patch modifies restricted control files; manual review required")
                 branch="ai/issue-"+issue
                 # Never overwrite an existing branch. Reconcile on interrupted publish.
                 if run_git(repo,"ls-remote","--heads","origin","refs/heads/"+branch,auth=True).strip():
-                    raise RuntimeError("AI branch already exists; reconcile existing branch/PR manually")
+                    raise GatewayError("AI branch already exists; reconcile existing branch/PR manually")
                 run_git(repo,"checkout","-b",branch)
                 run_git(repo,"-c","user.name=Issue Bot","-c","user.email=issue-bot@example.invalid","commit","-m",f"fix: issue #{issue}")
                 run_git(repo,"push","origin","HEAD:refs/heads/"+branch,auth=True)
