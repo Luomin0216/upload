@@ -83,3 +83,42 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(self.send("ask","2").status_code,202)
         self.run_next()
         self.assertTrue(self.client.get("/workbench/api/tasks/2").json()["plan_id"])
+
+    def test_issue_language(self):
+        from workbench import issue_reference
+        for text in ("重新分析编号#13的Issue","Issue 13","issue编号：13","＃13","第13号Issue",
+                     "demo/agent#13","https://gitcode.com/demo/agent/issues/13#note_7"):
+            self.assertEqual(issue_reference(text,self.p),"13",text)
+        for text in ("测试 Python 3.13","PR #13","MR #13","项目结构"):
+            self.assertIsNone(issue_reference(text,self.p))
+        for text in ("#12 #13","https://gitcode.com/other/agent/issues/13","other/agent#13"):
+            self.assertEqual(self.send(text=text).status_code,400)
+        self.assertIsNone(self.db.claim())
+
+    def test_private_reference_refresh(self):
+        self.db.save(self.p,"13",state="waiting_approval",mode="plan",plan_id="unchanged")
+        with patch.object(self.flow.api,"issue",return_value=dict(title="缺陷",body="原文",state="open")) as issue, \
+             patch.object(self.flow.api,"comments",side_effect=[[],[{"user":{"login":"bob"},"body":"最新回复"}],[]]) as comments, \
+             patch.object(self.flow.runner,"execute",wraps=self.flow.runner.execute) as execute:
+            task=self.send(text="重新分析编号#13的Issue").json()["task"]
+            self.run_next()
+            issue.assert_called_once_with(self.p,"13")
+            self.assertEqual(execute.call_args.args[2]["body"],"原文")
+            self.send(task=task,text="有没有新的回复？")
+            self.run_next()
+            comments.assert_called_with(self.p,"13")
+            self.assertEqual(execute.call_args.args[2]["comments"][0]["body"],"最新回复")
+            self.send(task=task,text="改看 Issue 14")
+            self.run_next()
+            issue.assert_called_with(self.p,"14")
+            self.assertEqual(execute.call_args.args[1],"consult")
+            self.assertEqual(self.db.job(self.p,"13")["plan_id"],"unchanged")
+            self.assertEqual(self.db.status()["outbox"],[])
+
+    def test_private_reference_unavailable(self):
+        with patch.object(self.flow.api,"issue",side_effect=GatewayError("private",404)),patch.object(self.flow.runner,"execute") as run:
+            task=self.send(text="看一下#13").json()["task"]
+            self.run_next()
+            run.assert_not_called()
+            detail=self.client.get("/workbench/api/tasks/"+task).json()
+            self.assertIn("未能完整读取",detail["messages"][-1]["body"])

@@ -264,3 +264,7 @@ printf 'FROM gitcode-issue-agent-runner:local\nCOPY runner.py /opt/runner.py\n' 
 
 首次生成有效期 365 天、包含 IP SAN 的自签名服务器证书，保存在 data/forge-https，下次启动复用。首次访问前通过可信渠道比对终端显示的 SHA-256 指纹。自签名不自带浏览器信任，不能保证浏览器允许继续。需要时通过可信渠道仅复制 forge.crt，按客户端策略信任并核对指纹，切勿分享 forge.key 或工作台密钥。此方案不适合多人共享管理员身份。登录沿用原工作台密钥。
 查看日志用 `tail -n 40 data/forge-https/server.log`。停止前通过 `ps -fp "$(cat data/forge-https/server.pid)"` 确认进程仍为 workbench_https.py，再执行 `kill "$(cat data/forge-https/server.pid)"`。
+
+### 在独立咨询中引用 Issue
+
+输入“重新分析编号#13的Issue”、Issue 13 或当前项目的 GitCode Issue 链接。网关通过 GitCode CLI 重新读取标题、状态、正文和最近最多 40 条评论，工作台显示来源和评论条数。后续追问沿用该编号并重新获取，提到另一编号即可切换。单次支持一个 Issue。新建独立咨询可清空历史上下文。仅工作台展示答案，不会发布评论或改变审批状态。需要公开回复时请明确选择 Issue 追问或制定修复方案。仅支持明确编号或链接，尚不支持按描述检索整个项目。

@@ -58,6 +58,54 @@ class Progress(logging.Handler):
             pass
 
 
+# Resolve only user-supplied references, never links embedded in retrieved content.
+LINK = re.compile(r"https?://(?P<host>[a-zA-Z0-9.:-]+)/(?P<repo>[\w.-]+/[\w.-]+)/issues?/(?P<num>[0-9]+)(?![a-zA-Z0-9_])(?:[?#][^\s，。]*)?",re.I)
+REF = re.compile(r"(?:(?P<repo>[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)\s*)?[#＃]\s*([0-9]+)(?![a-zA-Z0-9_])|(?:issues?|问题单|工单)\s*(?:编号|号)?\s*[:：]?\s*([0-9]+)(?![a-zA-Z0-9_])|(?:编号\s*|第\s*)([0-9]+)\s*(?:号)?\s*(?:的)?\s*issue",re.I)
+
+
+def issue_reference(text, project):
+    numbers=set()
+
+    def add(repo, number):
+        if repo and repo.casefold()!=project.casefold():
+            raise HTTPException(400,"该 Issue 不属于当前项目 "+project)
+        if not re.fullmatch("[1-9][0-9]{0,15}",number):
+            raise HTTPException(400,"请检查 Issue 编号")
+        numbers.add(number)
+
+    for link in LINK.finditer(text):
+        if link["host"].lower()!="gitcode.com":
+            raise HTTPException(400,"目前仅支持当前项目的 GitCode Issue 链接")
+        add(link["repo"],link["num"])
+    text=LINK.sub(" ",text)
+    text=re.sub(r"https?://\S+|(?:PR|MR|pull request|合并请求)\s*[#＃]\s*[0-9]+"," ",text,flags=re.I)
+    for match in REF.finditer(text):
+        add(match["repo"],match[2] or match[3] or match[4])
+    if len(numbers)>1:
+        raise HTTPException(400,"识别到多个 Issue，请先指定一个要分析的编号")
+    return next(iter(numbers),None)
+
+
+def read_issue_context(flow,p,number):
+    log=logging.getLogger("uvicorn.error")
+    log.info("Workbench project=%s issue=%s phase=read_issue",p,number)
+    item=flow.api.issue(p,number)
+    if not isinstance(item,dict) or not item.get("title"):
+        raise GatewayError("Invalid issue response")
+    log.info("Workbench project=%s issue=%s phase=read_comments",p,number)
+    comments=flow.api.comments(p,number)
+    if not isinstance(comments,list) or not all(isinstance(c,dict) for c in comments):
+        raise GatewayError("Invalid issue comments")
+    recent=[]
+    for c in comments[:40]:
+        user=c.get("user") or c.get("author") or {}
+        name=user.get("login") or user.get("username") if isinstance(user,dict) else ""
+        recent.append({"author":str(name or "unknown")[:100],"body":str(c.get("body") or c.get("note") or "")[:1500]})
+    return dict(project=p,number=number,title=str(item["title"])[:500],
+                body=str(item.get("body") or "")[:16000],state=str(item.get("state") or "")[:40],
+                comments=recent)
+
+
 def install(app, db, flow, mock):
     actor = env("WORKBENCH_LOGIN")
     digest = env("WORKBENCH_KEY_SHA256")
@@ -165,6 +213,7 @@ def install(app, db, flow, mock):
             raise HTTPException(409,"当前阶段不接受新指令")
         check("fix" if a.action=="approve" else "plan" if a.action=="plan" else job.get("mode","consult"))
         text=a.text.strip()
+        reference=issue_reference(text,project) if private else None
         if not private:
             if a.action=="ask" and text.startswith("/"):
                 raise HTTPException(400,"请使用操作按钮切换阶段")
@@ -183,6 +232,14 @@ def install(app, db, flow, mock):
             if c.execute("""SELECT 1 FROM events WHERE state IN ('running','queued') AND
                  json_extract(payload,'$.project')=? AND json_extract(payload,'$.issue')=?""",(project,i)).fetchone():
                 raise HTTPException(409,"任务执行中，请稍后再试")
+            if private:
+                if not reference and a.task:
+                    prev=c.execute("""SELECT json_extract(payload,'$.reference') FROM events
+                        WHERE json_extract(payload,'$.project')=? AND json_extract(payload,'$.issue')=?
+                        AND json_extract(payload,'$.actor')=? AND state='done'
+                        ORDER BY rowid DESC LIMIT 1""",(project,i,actor)).fetchone()
+                    reference=prev[0] if prev else None
+                event["reference"]=reference
             c.execute("INSERT INTO events(id,payload) VALUES(?,?)",(key,json.dumps(event)))
             c.execute("""INSERT INTO wb_meta VALUES(?,?,?,?,?) ON CONFLICT(project,issue)
                      DO UPDATE SET updated=excluded.updated""",(project,i,actor if private else "",text[:70] if private else "Issue #"+i,time.time()))
@@ -200,7 +257,22 @@ def private_task(db,flow,event):
         raise GatewayError("Workspace task unavailable")
     db.record(p,i,actor,event["text"])
     db.save(p,i,state="analyzing",mode="consult")
-    result=flow.runner.execute(p,"consult",dict(title=m[0],body="",latest=event["text"],
-        comments=[dict(author=r[0],body=r[1][:2000]) for r in reversed(rows)],approved_plan=""),issue=i)
+    history=[dict(author=r[0],body=r[1][:2000]) for r in reversed(rows)]
+    context=dict(title=m[0],body="",latest=event["text"],comments=history,approved_plan="")
+    number=event.get("reference")
+    if number:
+        try:
+            source=read_issue_context(flow,p,number)
+        except GatewayError as exc:
+            reason={403:"机器人没有读取权限",404:"编号不存在或机器人不可见",401:"机器人凭证失效"}.get(exc.http_status,"GitCode 读取失败，请检查 CLI 和网关日志")
+            db.record(p,i,"GitCode",f"未能完整读取 {p} #{number}，{reason}。本次未调用模型，请核对编号或权限后重试。")
+            db.save(p,i,state="needs_info",mode="consult")
+            return
+        label=f"#{number} · {source['title']}"
+        db.record(p,i,"GitCode",f"已读取 {p} {label}（{source['state']}），本次获取 {len(source['comments'])} 条评论。仅在工作台回答。",label[:160])
+        context.update(title=label,body=source["body"],comments=source["comments"],
+                       project=p,issue_number=number,issue_state=source["state"],workspace_history=history,
+                       latest="请以本轮读取的 Issue 原文、评论与当前仓库为依据，区分历史回复与可验证事实。用户请求："+event["text"])
+    result=flow.runner.execute(p,"consult",context,issue=i)
     db.record(p,i,"Agent",result["reply"])
     db.save(p,i,state="needs_info" if result.get("outcome")=="clarify" else "answered")
