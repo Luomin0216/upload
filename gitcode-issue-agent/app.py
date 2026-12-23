@@ -2,14 +2,18 @@ import asyncio, json, logging, re, threading, time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException
-from core import DB, GitCode, AgentRunner, Workflow, env, users, normalize, signature_valid, sha, PROJECT_RE, GatewayError, git_protocol, ssh_key_path
+from core import DB, GitCode, AgentRunner, Workflow, env, users, normalize, signature_valid, sha, PROJECT_RE, GatewayError, git_protocol, ssh_key_path, auth_mode
 
 mock=env("MODE","mock")=="mock"
 if env("MODE","mock") not in {"mock","real"}: raise RuntimeError("MODE must be mock or real")
 secret=env("WEBHOOK_SECRET")
 if len(secret)<32 or secret.startswith("replace-"): raise RuntimeError("Set a random WEBHOOK_SECRET (at least 32 characters)")
+authorization=auth_mode()
 if not mock:
-    for k in ["PROJECT","BASE_BRANCH","BOT_LOGIN","GITCODE_TOKEN","LLM_API_KEY","LLM_BASE_URL","LLM_MODEL","TRIGGER_USERS","APPROVER_USERS"]:
+    required=["PROJECT","BASE_BRANCH","BOT_LOGIN","GITCODE_TOKEN","LLM_API_KEY","LLM_BASE_URL","LLM_MODEL"]
+    if authorization=="allowlist":
+        required+=["TRIGGER_USERS","APPROVER_USERS"]
+    for k in required:
         if not env(k): raise RuntimeError("Missing "+k)
     if git_protocol()=="https" and not env("GITCODE_GIT_USER"): raise RuntimeError("Missing GITCODE_GIT_USER")
     if git_protocol()=="ssh": ssh_key_path()
@@ -22,7 +26,7 @@ logger=logging.getLogger("uvicorn.error")
 
 def worker():
     db.recover()
-    logger.info("Issue worker ready mode=%s", "mock" if mock else "real")
+    logger.info("Issue worker ready mode=%s auth_mode=%s", "mock" if mock else "real", authorization)
     while not stop.is_set():
         row=db.claim()
         if not row:

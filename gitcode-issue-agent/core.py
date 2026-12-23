@@ -4,6 +4,8 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 from dotenv import load_dotenv
 from skill_profiles import SkillProfileError, snapshot_profile
+from project_auth import (actor_valid, membership_confirmed, project_role, role_allows,
+                          PermissionResponseError)
 from comment_renderer import (render_answer, render_clarify, render_plan, render_blocked,
                               render_pr_created, render_merged)
 load_dotenv()
@@ -18,6 +20,15 @@ def safe_number(v):
     return v
 class GatewayError(RuntimeError):
     """Only controlled, credential-free diagnostic messages may use this type."""
+    def __init__(self, message, http_status=None):
+        super().__init__(message)
+        self.http_status = http_status
+
+def auth_mode():
+    mode=env("AUTH_MODE","allowlist").strip()
+    if mode not in {"allowlist","project"}:
+        raise GatewayError("AUTH_MODE must be allowlist or project")
+    return mode
 
 def sha(text): return hashlib.sha256(text.encode()).hexdigest()
 def signature_valid(body, headers, secret):
@@ -123,7 +134,7 @@ class GitCode:
             detail = f"HTTP {code}" if code else f"exit {result.returncode}"
             if result.returncode == 4 and not code:
                 detail += " (authentication/authorization failure)"
-            raise GatewayError(f"GitCode CLI {operation} failed: {detail}; verify remote state before retrying")
+            raise GatewayError(f"GitCode CLI {operation} failed: {detail}; verify remote state before retrying", http_status=int(code) if code else None)
         try:
             return json.loads(result.stdout) if result.stdout.strip() else {}
         except (ValueError, UnicodeError):
@@ -148,6 +159,36 @@ class GitCode:
 
     def repo_info(self, p):
         return self.call("GET", self.repo(p))
+
+    def member_permission(self, p, actor):
+        """Confirm project membership separately from the permission record."""
+        if not actor_valid(actor):
+            raise GatewayError("Invalid triggering user identifier")
+        if self.mock:
+            # Simulated roles only: no real platform calls in MODE=mock.
+            if actor in users("APPROVER_USERS"):
+                return {"login":actor,"permission":"admin"}
+            if actor in users("TRIGGER_USERS"):
+                return {"login":actor,"permission":"push"}
+            return None
+        endpoint = self.repo(p) + "/collaborators/" + quote(actor, safe="")
+        try:
+            member = self.call("GET", endpoint)
+        except GatewayError as ex:
+            if ex.http_status == 404:
+                return None
+            raise
+        try:
+            if not membership_confirmed(member, actor):
+                return None
+        except PermissionResponseError as ex:
+            raise GatewayError(str(ex) + "; authorization denied") from None
+        try:
+            return self.call("GET", endpoint + "/permission")
+        except GatewayError as ex:
+            if ex.http_status == 404:
+                return None
+            raise
 
     def issue(self, p, i):
         if self.mock:
@@ -306,12 +347,19 @@ def run_agent_container(docker, name):
 
 class AgentRunner:
     def __init__(self,mock): self.mock=mock
-    def execute(self,p,mode,context,base_sha=None,issue=None):
+    def execute(self,p,mode,context,base_sha=None,issue=None,authorize_write=None):
         if self.mock:
             if mode=="consult": return {"outcome":"answer","reply":"【MOCK】已分析示例项目，建议参考 README；可继续 @ai-bot 追问。","base_sha":"mock"}
             if mode=="plan":
                 if not context.get("latest"): return {"outcome":"clarify","reply":"【MOCK】请补充软件版本、复现步骤及期望行为。","base_sha":"mock"}
                 return {"outcome":"plan","reply":"【MOCK】问题已明确。","plan":"增加空值判断并新增回归测试。","base_sha":"mock"}
+            if mode=="fix":
+                if authorize_write is None:
+                    raise GatewayError("Missing trusted write authorization callback")
+                try:
+                    authorize_write("push_branch")
+                except GatewayError:
+                    return {"outcome":"blocked","reply":"审批权限复核未通过，未推送修复分支。","base_sha":"mock"}
             return {"outcome":"implemented","reply":"【MOCK】修复演示结果（并未执行真实代码或测试）。","verification":"模拟结果，未真实验证","patch":"mock","base_sha":"mock","branch":"ai/issue-"+issue}
         with tempfile.TemporaryDirectory(prefix="issue-agent-") as tmp:
             root=Path(tmp); repo=root/"repo"
@@ -378,6 +426,16 @@ class AgentRunner:
                     raise GatewayError("AI branch already exists; reconcile existing branch/PR manually")
                 run_git(repo,"checkout","-b",branch)
                 run_git(repo,"-c","user.name=Issue Bot","-c","user.email=issue-bot@example.invalid","commit","-m",f"fix: issue #{issue}")
+                # Re-authorize the human approver after the model's long-running
+                # task, immediately before the first remote code write.
+                if authorize_write is None:
+                    raise GatewayError("Missing trusted write authorization callback")
+                try:
+                    authorize_write("push_branch")
+                except GatewayError as ex:
+                    logger.warning("Issue %s#%s phase=push_blocked: %s", p, issue, ex)
+                    return {"outcome":"blocked","reply":"审批权限复核未通过，未推送修复分支。请维护者重新确认权限和方案。",
+                            "base_sha":actual,"loaded_skills":result["loaded_skills"]}
                 logger.info("Issue %s#%s phase=push_branch", p, issue)
                 run_git(repo,"push","origin","HEAD:refs/heads/"+branch,auth=True)
                 logger.info("Issue %s#%s phase=branch_pushed", p, issue)
@@ -397,6 +455,28 @@ def parse_bot_command(text, login):
 class Workflow:
     def __init__(self,db,api,runner):
         self.db=db; self.api=api; self.runner=runner
+    def actor_decision(self,p,actor,mode):
+        if auth_mode()=="allowlist":
+            member=actor in users("TRIGGER_USERS")|users("APPROVER_USERS")
+            allowed=member and (mode!="fix" or actor in users("APPROVER_USERS"))
+            return allowed, "allowlist" if member else "non_member"
+        permission=self.api.member_permission(p,actor)
+        try:
+            role=project_role(permission,actor)
+        except PermissionResponseError as ex:
+            raise GatewayError(str(ex) + "; authorization denied") from None
+        return role_allows(role,mode),role
+
+    def require_fix_permission(self,p,actor,phase):
+        # No cache or fallback for a write; recheck the original human actor.
+        try:
+            allowed,role=self.actor_decision(p,actor,"fix")
+        except GatewayError as ex:
+            raise GatewayError(f"Fix authorization recheck failed before {phase}: {ex}") from None
+        if not allowed:
+            raise GatewayError(f"Fix authorization recheck denied before {phase}; role={role}")
+        logger.info("Authorization recheck passed project=%s phase=%s role=%s",p,phase,role)
+
     def process(self,e):
         p=e["project"]
         if p!=env("PROJECT","demo/issue-agent"):
@@ -413,8 +493,8 @@ class Workflow:
         if actor==env("BOT_LOGIN","ai-bot"):
             logger.info("Event ignored reason=bot_self_event")
             return
-        if actor not in users("TRIGGER_USERS")|users("APPROVER_USERS"):
-            logger.info("Event ignored reason=actor_not_allowlisted")
+        if not actor_valid(actor):
+            logger.info("Event ignored reason=invalid_actor")
             return
         i=e["issue"]; job=self.db.job(p,i)
         mention="@"+env("BOT_LOGIN","ai-bot")
@@ -431,24 +511,32 @@ class Workflow:
             if job and job["state"] in {"waiting_merge","done","publishing","fixing"}:
                 logger.info("Issue %s#%s ignored reason=job_state_blocks_comment state=%s", p, i, job["state"])
                 return
-            if command.startswith("/fix"):
-                if actor not in users("APPROVER_USERS"):
-                    self.api.comment(p,i,"⛔ 仅配置的维护者可以批准修复。")
-                    return
-                parts=command.split()
-                if not job or job["state"]!="waiting_approval" or len(parts)!=2 or parts[1]!=job["plan_id"]:
-                    self.api.comment(p,i,"未找到匹配的待确认方案。请回复机器人给出的完整 /fix 命令，或 /plan 重新生成。")
-                    return
-                fresh=self.api.issue(p,i)
-                if sha(str(fresh.get("title"))+"\n"+str(fresh.get("body")))!=job["issue_hash"]:
-                    self.db.save(p,i,state="needs_info")
-                    self.api.comment(p,i,"Issue 内容已变更。请 /plan 重新分析。")
-                    return
-                mode="fix"
-            elif command.startswith("/plan"): mode="plan"
+            verb=command.split()[0] if command.split() else ""
+            if verb=="/fix": mode="fix"
+            elif verb=="/plan": mode="plan"
             else: mode=job["mode"] if job else "consult"
-            if mode=="fix" and not command.startswith("/fix"):
+            if mode=="fix" and verb!="/fix":
                 logger.info("Issue %s#%s ignored reason=fix_requires_approval", p, i)
+                return
+        allowed,role=self.actor_decision(p,actor,mode)
+        if not allowed:
+            reason="actor_not_allowlisted" if auth_mode()=="allowlist" and role=="non_member" else "insufficient_project_or_approval_permission"
+            logger.info("Issue %s#%s ignored reason=%s auth_mode=%s role=%s requested_mode=%s",p,i,reason,auth_mode(),role,mode)
+            # Preserve the original feedback for known allowlist participants.
+            # Project-authorization denials never generate a remote write.
+            if auth_mode()=="allowlist" and role=="allowlist" and mode=="fix":
+                self.api.comment(p,i,"⛔ 仅配置的维护者可以批准修复。")
+            return
+        logger.info("Issue %s#%s phase=authorization_passed auth_mode=%s role=%s requested_mode=%s",p,i,auth_mode(),role,mode)
+        if mode=="fix":
+            parts=command.split()
+            if not job or job["state"]!="waiting_approval" or len(parts)!=2 or parts[1]!=job["plan_id"]:
+                self.api.comment(p,i,"未找到匹配的待确认方案。请回复机器人给出的完整 /fix 命令，或 /plan 重新生成。")
+                return
+            fresh=self.api.issue(p,i)
+            if sha(str(fresh.get("title"))+"\n"+str(fresh.get("body")))!=job["issue_hash"]:
+                self.db.save(p,i,state="needs_info")
+                self.api.comment(p,i,"Issue 内容已变更。请 /plan 重新分析。")
                 return
         logger.info("Issue %s#%s phase=read_issue mode=%s", p, i, mode)
         issue=self.api.issue(p,i)
@@ -463,12 +551,16 @@ class Workflow:
                  "latest":e.get("text","")[:4000],"approved_plan":job["plan"] if job and mode=="fix" else ""}
         if mode=="fix":
             self.db.save(p,i,state="fixing")
-            r=self.runner.execute(p,mode,context,base_sha=job["base_sha"],issue=i)
+            r=self.runner.execute(p,mode,context,base_sha=job["base_sha"],issue=i,
+                                  authorize_write=lambda phase: self.require_fix_permission(p,actor,phase))
             if r.get("outcome")!="implemented" or not r.get("branch"):
                 self.db.save(p,i,state="needs_info",mode="plan")
                 self.api.comment(p,i,render_blocked(r,mention))
                 return
             self.db.save(p,i,state="publishing")
+            # A branch may already have been pushed. Never auto-replay if the
+            # new permission check fails; leave publishing for reconciliation.
+            self.require_fix_permission(p,actor,"create_pr")
             description=f"关联 Issue #{i}\n\n已批准方案：\n{job['plan']}\n\nAgent 报告（未经独立核验）：\n{r.get('reply','')}\n\n验证：\n{r.get('verification','未提供')}\n\n请以正式 CI 与人工评审为准。"
             pr=self.api.create_pr(p,i,r["branch"],description)
             number=safe_number(pr["number"])

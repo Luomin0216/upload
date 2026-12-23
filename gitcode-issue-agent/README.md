@@ -52,6 +52,7 @@ MODE=real
 PROJECT=your-org/your-repo
 BASE_BRANCH=main
 BOT_LOGIN=your-bot
+AUTH_MODE=allowlist
 TRIGGER_USERS=your-maintainer,your-test-user
 APPROVER_USERS=your-maintainer
 GITCODE_TOKEN=your-gitcode-token
@@ -179,7 +180,7 @@ printf 'FROM gitcode-issue-agent-runner:local\nCOPY runner.py /opt/runner.py\n' 
 
 ## 6. 安全与限制（MVP，不是生产方案）
 
-- 白名单测试项目 + 白名单用户，公开项目中的陌生用户默认不触发模型。审批使用显式维护者登录名白名单，生产需接入实时角色权限 API。
+- 单一配置项目 + 用户鉴权。默认静态白名单；可显式启用 GitCode 项目成员实时权限查询（见下节），查询失败不降级放行。公开项目中的陌生用户默认不触发模型。
 - 沙箱只获得源码快照、任务输入和模型凭据，不获得 GitCode Token/宿主 Git 配置/Docker socket；无宿主网络模式，capabilities 全部移除，有 CPU、内存、PID、超时限制，容器执行结束自动删除。
 - **Docker 不是绝对安全边界**：模型 API key 在容器环境变量中，Agent 命令可能读到；容器默认网络可访问外部。真实公网部署前应使用受限模型代理/短期或小配额凭据、出口 ACL（只允许批准的模型/依赖服务）、强化沙箱及审计，禁止把此版本用于未审核的任意公开仓库或私密数据。模型访问本身会发送代码上下文，请确认数据合规。
 - 当前 PR 始终为 draft，人工执行 CI/审查/合入；未开发 CI 状态轮询/自愈循环、自动合入、人工接管 UI 或跨项目/多仓扫描。
@@ -209,3 +210,26 @@ printf 'FROM gitcode-issue-agent-runner:local\nCOPY runner.py /opt/runner.py\n' 
 - https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-issues-number-comments/
 - https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls/
 - https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-pulls-number/
+
+## 接入 GitCode 项目成员权限（可选）
+
+无需修改机器人镜像，宿主网关通过现有 `gitcode api` CLI 查询触发 Issue 或 @机器人评论的**实际用户**，而非机器人自己的权限。分别查询项目成员关系（`GET /repos/:owner/:repo/collaborators/:username`）和项目权限（同路径加 `/permission`）。默认 `AUTH_MODE=allowlist` 保持原行为，启用 `AUTH_MODE=project` 后不再依据 TRIGGER_USERS / APPROVER_USERS 做真实鉴权。以下是本作业流的默认权限策略，不是 GitCode 原生权限表：
+
+| 已确认的角色 | 咨询 | 生成修复方案 | 批准 /fix |
+|---|---|---|---|
+| 浏览者 | 是 | 否 | 否 |
+| 参与者 | 是 | 是 | 否 |
+| 开发者 | 是 | 是 | 否 |
+| 维护者 / 管理员 | 是 | 是 | 是 |
+| 非成员 / 未识别角色 | 否 | 否 | 否 |
+
+兼容旧版 permission 值 pull、push、admin，分别按参与者、开发者、维护者处理。自定义角色、身份不匹配、无法识别的响应、API 错误不放行；404 或明确非成员按未授权处理。若角色信息冲突，取更保守的权限。项目成员模式下首次鉴权拒绝仅记录日志，避免陌生用户触发机器人评论；所有模式仍过滤机器人自己的事件。合并事件仅在关联 PR 已核实合入时回写，不自动合并。
+
+**先验证真实查询结果再切换：** 在 MODE=real 时执行（替换为实际成员和确认不属于该项目的真实 GitCode 账号）：
+
+```bash
+.venv/bin/python smoke_permissions.py --admin your-maintainer --member your-bot --nonmember known-nonmember
+```
+
+该脚本仅调用读取接口，不创建评论、分支或 PR，不运行模型。必须确认维护者允许 /fix、机器人是成员且真实非成员被拒绝。若输出 ERROR / FAIL，请保留原模式，检查 API 响应结构、机器人凭证读取权限及继承成员支持。验证通过再设置 `AUTH_MODE=project` 并按现有方式重启网关，保留旧名单便于显式回退。MODE=mock 只用配置的静态人员模拟角色，不验证真实成员。
+审批成功后，网关分别在推送分支前和创建 PR 前重新检查原审批人权限；如果分支已推送而 PR 创建前复核失败，作业留在 publishing 状态，需人工确认远端分支/PR 后处理，不能盲目重试。项目角色仅为网关附加授权策略，实际操作仍受机器人 Token、Git 仓库权限、保护分支与合并门禁约束。应以实际成员接口返回和组织继承权限行为为准，不将公开仓库读取成功视为成员授权。
