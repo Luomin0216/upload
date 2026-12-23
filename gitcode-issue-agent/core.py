@@ -247,6 +247,52 @@ def run_git(cwd, *args, auth=False, **kwargs):
     except OSError:
         raise GatewayError(f"Git {op} ({protocol or 'local'}) failed to start") from None
 
+def save_agent_diagnostic(name, raw):
+    """Private host-only, bounded failure log; not a public artifact or webhook response."""
+    if not re.fullmatch(r"issue-agent-[0-9a-f]{12}", name):
+        return "diagnostic unavailable"
+    content = (raw or b"").decode("utf-8", "replace")
+    # Best-effort exact-secret redaction. Logs can still contain project context.
+    for key in ("LLM_API_KEY", "GITCODE_TOKEN", "WEBHOOK_SECRET"):
+        secret = env(key)
+        if secret:
+            content = content.replace(secret, "[REDACTED]")
+    encoded = content.encode("utf-8")
+    tail = encoded[-256 * 1024:]
+    try:
+        folder = Path(env("DATA_DIR", "./data")) / "diagnostics"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder.chmod(0o700)
+        path = folder / (name + ".log")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(tail)
+        return "private diagnostic: diagnostics/" + path.name
+    except OSError:
+        return "diagnostic could not be saved"
+
+def run_agent_container(docker, name):
+    timeout = int(env("AGENT_TIMEOUT", "600"))
+    try:
+        result = subprocess.run(docker, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=timeout, check=False)
+        raw = result.stdout or b""
+        if result.returncode:
+            label = {125: "Docker run/start error", 126: "container command not executable",
+                     127: "container command missing", 137: "container killed (possibly memory pressure)"}.get(result.returncode, "Agent process error")
+            raise GatewayError(f"Agent sandbox exited {result.returncode} ({label}); " + save_agent_diagnostic(name, raw))
+        return raw
+    except subprocess.TimeoutExpired as ex:
+        raise GatewayError(f"Agent sandbox timed out after {timeout}s; " + save_agent_diagnostic(name, ex.stdout)) from None
+    except OSError:
+        raise GatewayError("Agent sandbox could not launch Docker; check executable and service permissions") from None
+    finally:
+        try:
+            subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=20, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
 class AgentRunner:
     def __init__(self,mock): self.mock=mock
     def execute(self,p,mode,context,base_sha=None,issue=None):
@@ -268,15 +314,17 @@ class AgentRunner:
             docker=["docker","run","--rm","--name",name,"--cpus=2","--memory=3g","--pids-limit=256","--cap-drop=ALL","--security-opt=no-new-privileges","--read-only","--tmpfs","/tmp:rw,exec,nosuid,size=2g","--mount",f"type=bind,src={bundle},dst=/input/source.tar,readonly","--mount",f"type=bind,src={req},dst=/input/request.json,readonly"]
             for k in ["LLM_MODEL","LLM_API_KEY","LLM_BASE_URL"]: docker.extend(["-e",k])
             docker.append(env("AGENT_IMAGE","gitcode-issue-agent-runner:local"))
+            raw = run_agent_container(docker, name)
+            lines = [x for x in raw.splitlines() if x.startswith(b"ISSUE_AGENT_RESULT=")]
+            if not lines:
+                raise GatewayError("Agent returned no structured result; " + save_agent_diagnostic(name, raw))
             try:
-                raw=subprocess.check_output(docker,stderr=subprocess.DEVNULL,timeout=int(env("AGENT_TIMEOUT","600")))
-            except (subprocess.SubprocessError,OSError):
-                raise GatewayError("Agent sandbox failed or timed out; check model, image and limits") from None
-            finally:
-                subprocess.run(["docker","rm","-f",name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False)
-            lines=[x for x in raw.splitlines() if x.startswith(b"ISSUE_AGENT_RESULT=")]
-            if not lines: raise GatewayError("Agent returned no structured result")
-            result=json.loads(lines[-1].split(b"=",1)[1]); result["base_sha"]=actual
+                result = json.loads(lines[-1].split(b"=",1)[1])
+                if not isinstance(result, dict):
+                    raise ValueError("result is not an object")
+            except (ValueError, UnicodeError):
+                raise GatewayError("Agent returned invalid structured JSON; " + save_agent_diagnostic(name, raw)) from None
+            result["base_sha"] = actual
             if mode=="fix" and result.get("outcome")=="implemented":
                 patch=result.get("patch","").encode("utf-8","surrogateescape")
                 if not patch: return {"outcome":"blocked","reply":"未发现代码变更，未创建 PR。","base_sha":actual}

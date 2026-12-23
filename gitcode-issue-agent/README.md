@@ -113,6 +113,16 @@ GITCODE_SSH_KEY=~/.ssh/gitcode-issue-agent
 6. 维护者在 GitCode 将草稿标记就绪、正常评审合入；等待 Hook 后确认 Issue 回写完成，检查关联 Issue 关闭行为。
 7. 重投相同 Hook 不重复触发；篡改签名返回 401；非白名单事件不执行。
 
+已有真实 Issue 的无写入 Agent 诊断（替换 4 为实际编号）：
+
+```sh
+.venv/bin/python smoke_issue_agent.py --issue 4
+```
+
+它会读取 Issue 与历史评论、按当前 Git 认证方式克隆代码并运行真实咨询 Agent，但不会发表评论、提交代码、修改数据库或创建 PR。
+
+容器失败时状态记录区分退出码和超时，并生成 `DATA_DIR/diagnostics/issue-agent-*.log` 的本机限长诊断文件（目录 0700，文件 0600）。日志经过已配置凭证的尽力脱敏，仍可能含项目或模型输出等敏感数据，仅可在服务器本地检查，不应上传或公开。应定期清理旧诊断日志。
+
 测试失败可用 .venv/bin/python show_state.py 在宿主机查看 SQLite 队列/作业/评论记录（原始事件含用户信息，不得公开）。日志错误仅保留可信网关生成的安全诊断（例如 Git clone、SSH 认证、HTTP 状态码），刻意不输出凭据和原始模型/工具输出。
 
 ## 6. 安全与限制（MVP，不是生产方案）
