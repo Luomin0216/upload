@@ -121,6 +121,14 @@ GITCODE_SSH_KEY=~/.ssh/gitcode-issue-agent
 
 它会读取 Issue 与历史评论、按当前 Git 认证方式克隆代码并运行真实咨询 Agent，但不会发表评论、提交代码、修改数据库或创建 PR。
 
+若模型以普通文本结束，Runner 会提示其使用带 schema 的 `finish` 工具，在同一会话和工作区内最多追加两次补救。只接收当前任务阶段合法、必要字段非空的结构化结果；连续三次不满足则保留诊断并退出，绝不将非结构化文本当作修复/开 PR 的依据。原有总体容器超时仍适用。日志标记 `ISSUE_AGENT_FINISH_ATTEMPT`、`ISSUE_AGENT_FINISH_REJECTED`、`ISSUE_AGENT_FINISH_OK` 可在容器日志或失败诊断中查看。
+
+只修改 Runner 时，可以基于已经验证的本地镜像更新脚本，避免重新安装 SDK 或升级依赖（请用实际配置的镜像名）：
+
+```sh
+printf 'FROM gitcode-issue-agent-runner:local\nCOPY runner.py /opt/runner.py\n' | docker build --pull=false -f - -t gitcode-issue-agent-runner:local .
+```
+
 容器失败时状态记录区分退出码和超时，并生成 `DATA_DIR/diagnostics/issue-agent-*.log` 的本机限长诊断文件（目录 0700，文件 0600）。日志经过已配置凭证的尽力脱敏，仍可能含项目或模型输出等敏感数据，仅可在服务器本地检查，不应上传或公开。应定期清理旧诊断日志。
 
 评论触发支持纯文本 `@机器人` 和 GitCode Webhook 实际返回的 Markdown 用户提及（`[@机器人](https://gitcode.com/机器人)`），两种格式均支持后续指令；原有用户白名单、方案审批和写入限制保持不变。
