@@ -257,3 +257,10 @@ printf 'FROM gitcode-issue-agent-runner:local\nCOPY runner.py /opt/runner.py\n' 
 ### 可选的公网 HTTPS 访问
 
 本节替代上面的 SSH 转发步骤。服务器端先启用单操作员工作台，保持 Uvicorn 绑定 127.0.0.1:8005，已有 Caddy 的 HTTP 80 站点需从 /usr/share/caddy 提供静态文件。安装 Certbot 5.4+，放行公网 TCP 80 用于 HTTP-01 及 TCP 8443 用于工作台。运行 sudo bash public_workbench.sh 公网IPv4地址，按提示接受证书服务条款。脚本使用独立的 forge-public.service，显式代理工作台路径并规范化上游请求头，不更改原有 Caddyfile。仅在同一台主机上使用。确认运行结束打印 Ready 后，通过 https://公网IPv4地址:8443/workbench 访问。工作台密钥即绑定操作员凭据，不能作为多人共享登录。建议限制 8443 访问源。续期依赖 HTTP 80 持续可用，检查 systemctl status forge-renew.timer 和证书有效期。关闭公网入口用 sudo systemctl disable --now forge-public.service forge-renew.timer，并撤销 8443 放行。现有 Certbot 全局续期服务可能继续续签该证书。
+
+### 自签名 HTTPS 演示入口（无需 Caddy、域名或 Certbot）
+
+在已启用工作台的 8005 网关旁，运行 `.venv/bin/python workbench_https.py 公网IPv4地址`。可选 `--port 18005`。要求 Ubuntu、OpenSSL 3 和本项目原有依赖。入口在后台运行，重启服务器后需要重新执行。只为演示者的公网来源 IP 放行 TCP 18005。保留原 8005 进程及环回绑定，无需修改 workbench.py。新进程仅向本机 8005 转发工作台白名单路由，不运行任务 Worker。若启用了其他公网入口，请分别管理其防火墙。
+
+首次生成有效期 365 天、包含 IP SAN 的自签名服务器证书，保存在 data/forge-https，下次启动复用。首次访问前通过可信渠道比对终端显示的 SHA-256 指纹。自签名不自带浏览器信任，不能保证浏览器允许继续。需要时通过可信渠道仅复制 forge.crt，按客户端策略信任并核对指纹，切勿分享 forge.key 或工作台密钥。此方案不适合多人共享管理员身份。登录沿用原工作台密钥。
+查看日志用 `tail -n 40 data/forge-https/server.log`。停止前通过 `ps -fp "$(cat data/forge-https/server.pid)"` 确认进程仍为 workbench_https.py，再执行 `kill "$(cat data/forge-https/server.pid)"`。
