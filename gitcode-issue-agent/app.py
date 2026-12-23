@@ -34,10 +34,16 @@ def worker():
         started=time.monotonic()
         try:
             event=json.loads(row["payload"])
+            progress.begin(event)
             # Only validated routing identifiers; never log issue/comment bodies.
             logger.info("Event running kind=%s project=%s issue=%s pr=%s",
                         event.get("kind"), event.get("project"), event.get("issue", "-"), event.get("pr", "-"))
-            workflow.process(event)
+            if event.get("origin")=="workbench" and (event["actor"]!=env("WORKBENCH_LOGIN") or not env("WORKBENCH_KEY_SHA256")):
+                raise GatewayError("Workbench operator changed")
+            if event["kind"]=="workspace":
+                workbench.private_task(db,workflow,event)
+            else:
+                workflow.process(event)
             db.finish(row["id"])
             logger.info("Event done kind=%s project=%s issue=%s pr=%s elapsed=%.1fs",
                         event.get("kind"), event.get("project"), event.get("issue", "-"), event.get("pr", "-"),
@@ -54,10 +60,12 @@ def worker():
 @asynccontextmanager
 async def lifespan(app):
     stop.clear()
+    logger.addHandler(progress)
     thread=threading.Thread(target=worker,daemon=True)
     thread.start()
     yield
     stop.set()
+    logger.removeHandler(progress)
 app=FastAPI(title="GitCode Issue Agent MVP",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 
 @app.get("/health")
@@ -90,3 +98,7 @@ async def hook(req:Request):
                 "queued" if accepted else "duplicate", event["kind"], event["project"],
                 event.get("issue", "-"), event.get("pr", "-"))
     return {"accepted":accepted}
+
+import workbench
+progress=workbench.Progress(db)
+workbench.install(app,db,workflow,mock)

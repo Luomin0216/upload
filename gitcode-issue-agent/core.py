@@ -55,10 +55,21 @@ class DB:
         self.path=str(path); Path(path).parent.mkdir(parents=True,exist_ok=True)
         with self.conn() as c:
             c.executescript("""
+            CREATE TABLE IF NOT EXISTS wb_progress(id INTEGER PRIMARY KEY,project TEXT,issue TEXT,phase TEXT,created REAL);
+            CREATE INDEX IF NOT EXISTS wb_phase ON wb_progress(project,issue,id);
+            CREATE TABLE IF NOT EXISTS wb_meta(project TEXT,issue TEXT,owner TEXT,title TEXT,updated REAL,PRIMARY KEY(project,issue));
+            CREATE TABLE IF NOT EXISTS wb_history(id INTEGER PRIMARY KEY,project TEXT,issue TEXT,author TEXT,body TEXT,created REAL);
+            CREATE INDEX IF NOT EXISTS wb_trace ON wb_history(project,issue,id);
             CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'queued',error TEXT);
             CREATE TABLE IF NOT EXISTS jobs(project TEXT,issue TEXT,state TEXT,mode TEXT,plan TEXT DEFAULT '',plan_id TEXT DEFAULT '',base_sha TEXT DEFAULT '',issue_hash TEXT DEFAULT '',pr TEXT DEFAULT '', PRIMARY KEY(project,issue));
             CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,project TEXT,issue TEXT,body TEXT);
             """)
+    def record(self,p,i,author,body,title=None):
+        with self.conn() as c:
+            now=time.time()
+            c.execute("""INSERT INTO wb_meta VALUES(?,?,?,?,?) ON CONFLICT(project,issue)
+                       DO UPDATE SET updated=excluded.updated,title=COALESCE(?,wb_meta.title)""",(p,i,"",title or "Issue #"+i,now,title))
+            c.execute("INSERT INTO wb_history(project,issue,author,body,created) VALUES(?,?,?,?,?)",(p,i,author,body,now))
     def conn(self):
         c=sqlite3.connect(self.path,timeout=20); c.row_factory=sqlite3.Row; return c
     def enqueue(self,key,event):
@@ -207,6 +218,7 @@ class GitCode:
             self.run(["issue", "comment", safe_number(i), "-R", p, "--body-file", "-", "--json"],
                      "issue comment", text.encode("utf-8"))
         self.db.log(p, i, text)
+        self.db.record(p,i,"Agent",text)
         logger.info("Issue %s#%s phase=comment_written", p, i)
 
     def create_pr(self, p, i, branch, body):
@@ -544,7 +556,13 @@ class Workflow:
             logger.info("Issue %s#%s ignored reason=issue_closed", p, i)
             return
         logger.info("Issue %s#%s phase=read_comments", p, i)
+        self.db.record(p,i,actor,e.get("text") or str(issue.get("body") or "新建 Issue")[:16000],str(issue.get("title") or "Issue #"+i)[:160])
         comments=self.api.comments(p,i)
+        with self.db.conn() as c:
+            notes=c.execute("""SELECT payload FROM events WHERE state='done' AND json_extract(payload,'$.project')=?
+                AND json_extract(payload,'$.issue')=? AND json_extract(payload,'$.origin')='workbench'
+                ORDER BY rowid DESC LIMIT 10""",(p,i)).fetchall()
+        comments=comments[:40-len(notes)]+[{"user":{"login":n["actor"]},"body":n["text"]} for n in map(lambda row:json.loads(row[0]),notes)]
         # Full issue + recent comments from GitCode, prior plan and latest message preserve context.
         context={"title":str(issue.get("title",""))[:4000],"body":str(issue.get("body",""))[:16000],
                  "comments":[{"author":(c.get("user") or {}).get("login",""),"body":str(c.get("body",""))[:2000]} for c in comments[:40]],
