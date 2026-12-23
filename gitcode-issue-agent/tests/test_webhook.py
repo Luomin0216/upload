@@ -18,5 +18,22 @@ class WebhookTest(unittest.TestCase):
                     if j and j["state"]=="answered": break
                     time.sleep(.1)
                 else: self.fail("event not processed")
+                note=json.dumps({"object_kind":"note","project":{"path_with_namespace":"demo/issue-agent"},
+                    "user":{"username":"alice"},"object_attributes":{"id":212896230,
+                    "noteable_type":"Issue","note":"[@ai-bot](https://gitcode.com/ai-bot) 请重新分析这个问题。"},
+                    "issue":{"iid":1}},ensure_ascii=False).encode()
+                note_header={"X-GitCode-Signature-256":"sha256="+hmac.new(b"s"*40,note,hashlib.sha256).hexdigest()}
+                with self.assertLogs("uvicorn.error",level="INFO") as logs:
+                    self.assertEqual(client.post("/webhook/gitcode",content=note,headers=note_header).json(),{"accepted":True})
+                    for _ in range(30):
+                        status=app.db.status()
+                        if any(e["id"].endswith(":note:212896230") and e["state"]=="done" for e in status["events"]):
+                            break
+                        time.sleep(.1)
+                    else: self.fail("Markdown mention event not processed")
+                self.assertEqual(len(status["outbox"]),2)
+                self.assertTrue(any("Webhook queued" in line for line in logs.output))
+                self.assertTrue(any("phase=comment_written" in line for line in logs.output))
+                self.assertFalse(any("请重新分析这个问题" in line for line in logs.output))
                 self.assertEqual(client.get("/health").json()["mode"],"mock")
 if __name__=="__main__": unittest.main()

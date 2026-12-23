@@ -1,9 +1,10 @@
 """Trusted gateway; all remote writes are performed here, not by Agent."""
-import hashlib, hmac, json, os, re, shlex, shutil, sqlite3, subprocess, sys, tempfile, uuid
+import hashlib, hmac, json, logging, os, re, shlex, shutil, sqlite3, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 from urllib.parse import quote, urlencode
 from dotenv import load_dotenv
 load_dotenv()
+logger=logging.getLogger("uvicorn.error")
 PROJECT_RE = re.compile(r"^[\w.-]+/[\w.-]+$", re.ASCII)
 DIGITS = re.compile(r"^[0-9]+$")
 def env(name,default=""): return os.environ.get(name,default)
@@ -156,13 +157,16 @@ class GitCode:
         return self.call("GET", self.repo(p) + "/issues/" + safe_number(i) + "/comments", params={"per_page":40,"order":"desc"})
 
     def comment(self, p, i, text):
+        logger.info("Issue %s#%s phase=write_comment", p, i)
         if not self.mock:
             self.repo(p)  # validate the explicit target repository
             self.run(["issue", "comment", safe_number(i), "-R", p, "--body-file", "-", "--json"],
                      "issue comment", text.encode("utf-8"))
         self.db.log(p, i, text)
+        logger.info("Issue %s#%s phase=comment_written", p, i)
 
     def create_pr(self, p, i, branch, body):
+        logger.info("Issue %s#%s phase=create_pr", p, i)
         if self.mock:
             return {"number":128,"html_url":"mock://pull/128"}
         i = safe_number(i)
@@ -273,16 +277,20 @@ def save_agent_diagnostic(name, raw):
 
 def run_agent_container(docker, name):
     timeout = int(env("AGENT_TIMEOUT", "600"))
+    started = time.monotonic()
+    logger.info("Agent phase=container_start container=%s timeout=%ss", name, timeout)
     try:
         result = subprocess.run(docker, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 timeout=timeout, check=False)
         raw = result.stdout or b""
+        logger.info("Agent phase=container_exit container=%s code=%s elapsed=%.1fs", name, result.returncode, time.monotonic()-started)
         if result.returncode:
             label = {125: "Docker run/start error", 126: "container command not executable",
                      127: "container command missing", 137: "container killed (possibly memory pressure)"}.get(result.returncode, "Agent process error")
             raise GatewayError(f"Agent sandbox exited {result.returncode} ({label}); " + save_agent_diagnostic(name, raw))
         return raw
     except subprocess.TimeoutExpired as ex:
+        logger.warning("Agent phase=container_timeout container=%s elapsed=%.1fs", name, time.monotonic()-started)
         raise GatewayError(f"Agent sandbox timed out after {timeout}s; " + save_agent_diagnostic(name, ex.stdout)) from None
     except OSError:
         raise GatewayError("Agent sandbox could not launch Docker; check executable and service permissions") from None
@@ -304,8 +312,10 @@ class AgentRunner:
             return {"outcome":"implemented","reply":"【MOCK】修复演示结果（并未执行真实代码或测试）。","verification":"模拟结果，未真实验证","patch":"mock","base_sha":"mock","branch":"ai/issue-"+issue}
         with tempfile.TemporaryDirectory(prefix="issue-agent-") as tmp:
             root=Path(tmp); repo=root/"repo"
+            logger.info("Issue %s#%s phase=clone_repository mode=%s", p, issue, mode)
             run_git(root,"clone","--depth","1","--single-branch","--branch",env("BASE_BRANCH","main"),git_remote(p),str(repo),auth=True)
             actual=run_git(repo,"rev-parse","HEAD").decode().strip()
+            logger.info("Issue %s#%s phase=repository_ready", p, issue)
             if base_sha and actual!=base_sha: return {"outcome":"blocked","reply":"目标分支已更新，请重新生成并确认方案。","base_sha":actual}
             bundle=root/"source.tar"; bundle.write_bytes(run_git(repo,"archive","--format=tar","HEAD"))
             req=root/"request.json"; req.write_text(json.dumps({"mode":mode,**context},ensure_ascii=False))
@@ -314,6 +324,7 @@ class AgentRunner:
             docker=["docker","run","--rm","--name",name,"--cpus=2","--memory=3g","--pids-limit=256","--cap-drop=ALL","--security-opt=no-new-privileges","--read-only","--tmpfs","/tmp:rw,exec,nosuid,size=2g","--mount",f"type=bind,src={bundle},dst=/input/source.tar,readonly","--mount",f"type=bind,src={req},dst=/input/request.json,readonly"]
             for k in ["LLM_MODEL","LLM_API_KEY","LLM_BASE_URL"]: docker.extend(["-e",k])
             docker.append(env("AGENT_IMAGE","gitcode-issue-agent-runner:local"))
+            logger.info("Issue %s#%s phase=agent_running container=%s", p, issue, name)
             raw = run_agent_container(docker, name)
             lines = [x for x in raw.splitlines() if x.startswith(b"ISSUE_AGENT_RESULT=")]
             if not lines:
@@ -324,6 +335,7 @@ class AgentRunner:
                     raise ValueError("result is not an object")
             except (ValueError, UnicodeError):
                 raise GatewayError("Agent returned invalid structured JSON; " + save_agent_diagnostic(name, raw)) from None
+            logger.info("Issue %s#%s phase=agent_result_ready", p, issue)
             result["base_sha"] = actual
             if mode=="fix" and result.get("outcome")=="implemented":
                 patch=result.get("patch","").encode("utf-8","surrogateescape")
@@ -342,35 +354,59 @@ class AgentRunner:
                     raise GatewayError("AI branch already exists; reconcile existing branch/PR manually")
                 run_git(repo,"checkout","-b",branch)
                 run_git(repo,"-c","user.name=Issue Bot","-c","user.email=issue-bot@example.invalid","commit","-m",f"fix: issue #{issue}")
+                logger.info("Issue %s#%s phase=push_branch", p, issue)
                 run_git(repo,"push","origin","HEAD:refs/heads/"+branch,auth=True)
+                logger.info("Issue %s#%s phase=branch_pushed", p, issue)
                 result["branch"]=branch
             result.pop("patch",None)
             return result
+
+def parse_bot_command(text, login):
+    """Accept plain mentions and GitCode's canonical Markdown user mention."""
+    text = text.strip()
+    for mention in (f"@{login}", f"[@{login}](https://gitcode.com/{login})"):
+        if text.startswith(mention) and (len(text) == len(mention) or text[len(mention)].isspace()):
+            return text[len(mention):].strip()
+    return None
+
 
 class Workflow:
     def __init__(self,db,api,runner):
         self.db=db; self.api=api; self.runner=runner
     def process(self,e):
         p=e["project"]
-        if p!=env("PROJECT","demo/issue-agent"): return
+        if p!=env("PROJECT","demo/issue-agent"):
+            logger.info("Event ignored reason=project_not_configured")
+            return
         if e["kind"]=="merged":
             job=self.db.by_pr(p,e["pr"])
             if job and job["state"]!="done" and self.api.merged(p,e["pr"]):
                 self.api.comment(p,job["issue"],f"✅ 已确认 PR #{e['pr']} 合入。修复闭环完成；Issue 是否关闭以仓库设置及关联关系为准。")
                 self.db.save(p,job["issue"],state="done")
+            else: logger.info("Merge event ignored reason=no_pending_confirmed_merge")
             return
         actor=e["actor"]
-        if actor==env("BOT_LOGIN","ai-bot") or actor not in users("TRIGGER_USERS")|users("APPROVER_USERS"): return
+        if actor==env("BOT_LOGIN","ai-bot"):
+            logger.info("Event ignored reason=bot_self_event")
+            return
+        if actor not in users("TRIGGER_USERS")|users("APPROVER_USERS"):
+            logger.info("Event ignored reason=actor_not_allowlisted")
+            return
         i=e["issue"]; job=self.db.job(p,i)
         mention="@"+env("BOT_LOGIN","ai-bot")
         if e["kind"]=="open":
-            if job: return
+            if job:
+                logger.info("Issue %s#%s ignored reason=job_already_exists", p, i)
+                return
             mode="plan" if {"bug","ai-fix"} & set(e.get("labels",[])) else "consult"
         else:
-            text=e["text"].strip()
-            if not text.startswith(mention) or (len(text)>len(mention) and not text[len(mention)].isspace()): return
-            command=text[len(mention):].strip()
-            if job and job["state"] in {"waiting_merge","done","publishing","fixing"}: return
+            command=parse_bot_command(e["text"], env("BOT_LOGIN","ai-bot"))
+            if command is None:
+                logger.info("Issue %s#%s ignored reason=missing_bot_mention", p, i)
+                return
+            if job and job["state"] in {"waiting_merge","done","publishing","fixing"}:
+                logger.info("Issue %s#%s ignored reason=job_state_blocks_comment state=%s", p, i, job["state"])
+                return
             if command.startswith("/fix"):
                 if actor not in users("APPROVER_USERS"):
                     self.api.comment(p,i,"⛔ 仅配置的维护者可以批准修复。")
@@ -387,9 +423,15 @@ class Workflow:
                 mode="fix"
             elif command.startswith("/plan"): mode="plan"
             else: mode=job["mode"] if job else "consult"
-            if mode=="fix" and not command.startswith("/fix"): return
+            if mode=="fix" and not command.startswith("/fix"):
+                logger.info("Issue %s#%s ignored reason=fix_requires_approval", p, i)
+                return
+        logger.info("Issue %s#%s phase=read_issue mode=%s", p, i, mode)
         issue=self.api.issue(p,i)
-        if issue.get("state") in {"closed","close"}: return
+        if issue.get("state") in {"closed","close"}:
+            logger.info("Issue %s#%s ignored reason=issue_closed", p, i)
+            return
+        logger.info("Issue %s#%s phase=read_comments", p, i)
         comments=self.api.comments(p,i)
         # Full issue + recent comments from GitCode, prior plan and latest message preserve context.
         context={"title":str(issue.get("title",""))[:4000],"body":str(issue.get("body",""))[:16000],
@@ -410,6 +452,7 @@ class Workflow:
             self.api.comment(p,i,f"已创建草稿 PR #{number}：{pr.get('html_url',pr.get('web_url',''))}\n{r.get('reply','')}\nAgent 自报验证：{r.get('verification','未提供')}\n请等待 CI 与维护者评审、合入。")
             return
         self.db.save(p,i,state="analyzing",mode=mode)
+        logger.info("Issue %s#%s phase=analyzing mode=%s", p, i, mode)
         r=self.runner.execute(p,mode,context,issue=i)
         if mode=="plan" and r.get("outcome")=="plan" and r.get("plan"):
             fingerprint=sha(json.dumps(context,sort_keys=True,ensure_ascii=False)+r["plan"]+r["base_sha"])[:12]

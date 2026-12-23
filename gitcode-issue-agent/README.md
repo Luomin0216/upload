@@ -123,6 +123,10 @@ GITCODE_SSH_KEY=~/.ssh/gitcode-issue-agent
 
 容器失败时状态记录区分退出码和超时，并生成 `DATA_DIR/diagnostics/issue-agent-*.log` 的本机限长诊断文件（目录 0700，文件 0600）。日志经过已配置凭证的尽力脱敏，仍可能含项目或模型输出等敏感数据，仅可在服务器本地检查，不应上传或公开。应定期清理旧诊断日志。
 
+评论触发支持纯文本 `@机器人` 和 GitCode Webhook 实际返回的 Markdown 用户提及（`[@机器人](https://gitcode.com/机器人)`），两种格式均支持后续指令；原有用户白名单、方案审批和写入限制保持不变。
+
+正式服务的 INFO 日志包含 Webhook queued/duplicate/ignored、事件 running/done、跳过原因、读取 Issue、克隆仓库、Agent 容器名称及退出状态、回写评论等阶段，不打印评论正文或原始模型输出。通过 `tail -f agent.log`（若启动时重定向到此文件）查看，`docker ps --filter name=issue-agent-` 查看仍在运行的容器。事件 done 也可能是已忽略，请结合 reason 日志判断。
+
 测试失败可用 .venv/bin/python show_state.py 在宿主机查看 SQLite 队列/作业/评论记录（原始事件含用户信息，不得公开）。日志错误仅保留可信网关生成的安全诊断（例如 Git clone、SSH 认证、HTTP 状态码），刻意不输出凭据和原始模型/工具输出。
 
 ## 6. 安全与限制（MVP，不是生产方案）

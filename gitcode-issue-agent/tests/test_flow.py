@@ -1,7 +1,7 @@
 import hashlib,hmac,json,os,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
-from core import DB,GitCode,AgentRunner,Workflow,signature_valid,normalize
+from core import DB,GitCode,AgentRunner,Workflow,signature_valid,normalize,parse_bot_command
 
 class FlowTest(unittest.TestCase):
     def setUp(self):
@@ -20,6 +20,28 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.db.job(self.p,"1")["state"],"answered")
         self.send("note","1",text="@ai-bot 请继续")
         self.assertEqual(len(self.db.status()["outbox"]),2)
+    def test_gitcode_markdown_mention(self):
+        with patch.dict(os.environ, {"BOT_LOGIN":"HeiBaiHui-AI-Bot"}):
+            self.send("open","6",labels=[])
+            with self.assertLogs("uvicorn.error", level="INFO") as logs:
+                self.send("note","6",text="[@HeiBaiHui-AI-Bot](https://gitcode.com/HeiBaiHui-AI-Bot) 请重新分析这个问题。")
+            self.assertEqual(len(self.db.status()["outbox"]),2)
+            self.assertTrue(any("phase=comment_written" in line for line in logs.output))
+            self.assertFalse(any("请重新分析这个问题" in line for line in logs.output))
+    def test_mention_parser_boundaries(self):
+        for mention in ("@ai-bot", "[@ai-bot](https://gitcode.com/ai-bot)"):
+            self.assertEqual(parse_bot_command(mention+" /fix abc", "ai-bot"), "/fix abc")
+            self.assertEqual(parse_bot_command(mention, "ai-bot"), "")
+        for text in ("@ai-bot-other hello", "[@ai-bot](https://gitcode.com/other) /fix abc",
+                     "[@ai-bot](https://example.com/ai-bot) /fix abc", "hello @ai-bot",
+                     "[@ai-bot](https://gitcode.com/ai-bot)abc"):
+            self.assertIsNone(parse_bot_command(text, "ai-bot"))
+    def test_skip_logged(self):
+        with self.assertLogs("uvicorn.error", level="INFO") as logs:
+            self.send("note","6",text="普通评论，不应触发")
+        self.assertTrue(any("reason=missing_bot_mention" in line for line in logs.output))
+        self.assertFalse(any("普通评论" in line for line in logs.output))
+        self.assertEqual(len(self.db.status()["outbox"]),0)
     def test_fix(self):
         self.send("open",labels=["bug"])
         self.assertEqual(self.db.job(self.p,"2")["state"],"needs_info")
@@ -29,7 +51,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.db.job(self.p,"2")["state"],"waiting_approval")
         self.send("note",text="@ai-bot /fix wrong")
         self.assertEqual(self.db.job(self.p,"2")["state"],"waiting_approval")
-        self.send("note",text="@ai-bot /fix "+j["plan_id"])
+        self.send("note",text="[@ai-bot](https://gitcode.com/ai-bot) /fix "+j["plan_id"])
         self.assertEqual(self.db.job(self.p,"2")["state"],"waiting_merge")
         self.send("merged",pr="128")
         self.assertEqual(self.db.job(self.p,"2")["state"],"done")

@@ -18,21 +18,34 @@ if not mock:
 db=DB(Path(env("DATA_DIR","./data"))/"state.db")
 workflow=Workflow(db,GitCode(db,mock),AgentRunner(mock))
 stop=threading.Event()
+logger=logging.getLogger("uvicorn.error")
 
 def worker():
     db.recover()
+    logger.info("Issue worker ready mode=%s", "mock" if mock else "real")
     while not stop.is_set():
         row=db.claim()
         if not row:
             stop.wait(.25); continue
-        try: workflow.process(json.loads(row["payload"])); db.finish(row["id"])
+        started=time.monotonic()
+        try:
+            event=json.loads(row["payload"])
+            # Only validated routing identifiers; never log issue/comment bodies.
+            logger.info("Event running kind=%s project=%s issue=%s pr=%s",
+                        event.get("kind"), event.get("project"), event.get("issue", "-"), event.get("pr", "-"))
+            workflow.process(event)
+            db.finish(row["id"])
+            logger.info("Event done kind=%s project=%s issue=%s pr=%s elapsed=%.1fs",
+                        event.get("kind"), event.get("project"), event.get("issue", "-"), event.get("pr", "-"),
+                        time.monotonic()-started)
         except GatewayError as ex:
             # Only explicitly sanitized, gateway-owned diagnostic messages are persisted.
             db.finish(row["id"],str(ex))
-            logging.getLogger("uvicorn.error").warning("Workflow failed: %s", ex)
+            logger.warning("Workflow failed after %.1fs: %s", time.monotonic()-started, ex)
         except Exception as ex:
             # Don't leak tokens, URLs or raw model/tool logs.
             db.finish(row["id"],type(ex).__name__+": execution failed; inspect local configuration and reconcile any writes")
+            logger.warning("Workflow failed after %.1fs: %s (inspect local state)", time.monotonic()-started, type(ex).__name__)
 
 @asynccontextmanager
 async def lifespan(app):
@@ -58,9 +71,18 @@ async def hook(req:Request):
     try:
         payload=json.loads(raw); event=normalize(payload)
     except (ValueError,KeyError,TypeError,AttributeError): raise HTTPException(400,"invalid event")
-    if not event or event["project"]!=env("PROJECT","demo/issue-agent"): return {"accepted":False}
+    if not event:
+        logger.info("Webhook ignored reason=unsupported_event")
+        return {"accepted":False}
+    if event["project"]!=env("PROJECT","demo/issue-agent"):
+        logger.info("Webhook ignored reason=project_not_configured")
+        return {"accepted":False}
     # Stable entity IDs avoid repeating a new-issue or comment action after webhook retries.
     if event["kind"]=="note": key=event["project"]+":note:"+event["comment_id"]
     elif event["kind"]=="open": key=event["project"]+":open:"+event["issue"]
     else: key=event["project"]+":merge:"+event["pr"]
-    return {"accepted":bool(db.enqueue(key,event))}
+    accepted=bool(db.enqueue(key,event))
+    logger.info("Webhook %s kind=%s project=%s issue=%s pr=%s",
+                "queued" if accepted else "duplicate", event["kind"], event["project"],
+                event.get("issue", "-"), event.get("pr", "-"))
+    return {"accepted":accepted}
