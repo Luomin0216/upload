@@ -1,8 +1,7 @@
 """Trusted gateway; all remote writes are performed here, not by Agent."""
-import hashlib, hmac, json, os, re, sqlite3, subprocess, tempfile, uuid
+import hashlib, hmac, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, uuid
 from pathlib import Path
-from urllib.parse import quote
-import httpx
+from urllib.parse import quote, urlencode
 from dotenv import load_dotenv
 load_dotenv()
 PROJECT_RE = re.compile(r"^[\w.-]+/[\w.-]+$", re.ASCII)
@@ -79,32 +78,96 @@ class DB:
             return {t:[dict(r) for r in c.execute("SELECT * FROM "+t)] for t in ["events","jobs","outbox"]}
 
 class GitCode:
-    def __init__(self,db,mock):
-        self.db=db; self.mock=mock
-        self.client=None if mock else httpx.Client(base_url="https://api.gitcode.com/api/v5",timeout=30,follow_redirects=False,trust_env=False)
-        self.token=env("GITCODE_TOKEN")
-    def call(self,method,path,body=None,params=None):
+    """GitCode CLI transport only. The gateway, not the sandbox, owns the token."""
+    def __init__(self, db, mock):
+        self.db = db
+        self.mock = mock
+        self.token = env("GITCODE_TOKEN")
+
+    def executable(self):
+        # Prefer the pinned CLI installed next to this project's Python interpreter.
+        configured = env("GITCODE_CLI")
+        local = Path(sys.executable).parent / "gitcode"
+        path = shutil.which(configured) if configured else (str(local) if local.is_file() and os.access(local, os.X_OK) else shutil.which("gitcode"))
+        if not path:
+            raise RuntimeError("GitCode CLI not installed: install gitcode-cli==0.12.0 in .venv")
+        return os.path.abspath(path)
+
+    def run(self, args, operation, data=None):
+        if not self.token:
+            raise RuntimeError("GITCODE_TOKEN is missing")
+        # No shell, no ambient model keys, no cached CLI account or repository config.
+        # Credentials travel only in the process environment; body goes through stdin.
+        cmd = [self.executable(), "--no-interactive", "--no-update-check", *args]
+        with tempfile.TemporaryDirectory(prefix="gitcode-cli-") as work:
+            clean = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SSL_CERT_FILE", "SSL_CERT_DIR") if k in os.environ}
+            clean.update(HOME=work, XDG_CONFIG_HOME=work, GC_TOKEN=self.token,
+                         GITCODE_TOKEN=self.token, CI="true", GC_NO_UPDATE_CHECK="1")
+            try:
+                result = subprocess.run(cmd, cwd=work, env=clean, input=data or b"",
+                                        capture_output=True, timeout=60, check=False)
+            except (subprocess.SubprocessError, OSError):
+                raise RuntimeError(f"GitCode CLI {operation} failed or timed out; verify remote state before retrying") from None
+        if result.returncode:
+            # CLI stderr may contain a URL, token or response body. Never propagate it verbatim.
+            raw = result.stderr.decode("utf-8", "replace")
+            status = re.search(r"(?i)\b(?:HTTP(?: status)?[: ]+|status(?: code)?[: =]+)([45]\d\d)\b|\b(40[0134]|409|422|429|5\d\d)\s+(?:Forbidden|Unauthorized|Not Found|Conflict|Unprocessable|Too Many|Internal Server|Bad Gateway|Service Unavailable|Gateway Timeout)", raw)
+            code = next((x for x in status.groups() if x), "") if status else ""
+            detail = f"HTTP {code}" if code else f"exit {result.returncode}"
+            if result.returncode == 4 and not code:
+                detail += " (authentication/authorization failure)"
+            raise RuntimeError(f"GitCode CLI {operation} failed: {detail}; verify remote state before retrying")
         try:
-            r=self.client.request(method,path,params={"access_token":self.token,**(params or {})},json=body)
-            if not r.is_success: raise RuntimeError(f"GitCode {method} failed: HTTP {r.status_code}")
-            return r.json() if r.content else {}
-        except httpx.HTTPError:
-            raise RuntimeError("GitCode transport error; verify remote state before retrying") from None
-    def repo(self,p): return "/repos/"+"/".join(quote(x,safe="") for x in p.split("/"))
-    def issue(self,p,i):
-        if self.mock: return {"title":"示例缺陷" if i=="2" else "使用咨询","body":"空描述触发异常" if i=="2" else "如何使用项目？","state":"open"}
-        return self.call("GET",self.repo(p)+"/issues/"+i)
-    def comments(self,p,i):
-        if self.mock: return []
-        return self.call("GET",self.repo(p)+"/issues/"+i+"/comments",params={"per_page":40,"order":"desc"})
-    def comment(self,p,i,text):
-        if not self.mock: self.call("POST",self.repo(p)+"/issues/"+i+"/comments",{"body":text})
-        self.db.log(p,i,text)
-    def create_pr(self,p,i,branch,body):
-        if self.mock: return {"number":128,"html_url":"mock://pull/128"}
-        return self.call("POST",self.repo(p)+"/pulls",{"title":f"fix: issue #{i}","head":branch,"base":env("BASE_BRANCH","main"),"body":body,"draft":True,"inner_issue_nums":i,"close_related_issue":True})
-    def merged(self,p,pr):
-        return self.mock or self.call("GET",self.repo(p)+"/pulls/"+pr).get("state")=="merged"
+            return json.loads(result.stdout) if result.stdout.strip() else {}
+        except (ValueError, UnicodeError):
+            raise RuntimeError(f"GitCode CLI {operation} returned invalid JSON; verify remote state before retrying") from None
+
+    def call(self, method, path, body=None, params=None):
+        # Generic CLI command preserves native JSON fields and issue-linked draft PR options.
+        endpoint = path.lstrip("/") + ("?" + urlencode(params) if params else "")
+        args = ["api", endpoint, "--method", method]
+        if body is not None:
+            args += ["--header", "Content-Type: application/json", "--input", "-"]
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        return self.run(args, method + " " + path, data)
+
+    def repo(self, p):
+        if not PROJECT_RE.fullmatch(p):
+            raise ValueError("invalid GitCode project")
+        return "/repos/" + "/".join(quote(x, safe="") for x in p.split("/"))
+
+    def whoami(self):
+        return self.call("GET", "/user")
+
+    def repo_info(self, p):
+        return self.call("GET", self.repo(p))
+
+    def issue(self, p, i):
+        if self.mock:
+            return {"title":"示例缺陷" if i=="2" else "使用咨询","body":"空描述触发异常" if i=="2" else "如何使用项目？","state":"open"}
+        return self.call("GET", self.repo(p) + "/issues/" + safe_number(i))
+
+    def comments(self, p, i):
+        if self.mock:
+            return []
+        return self.call("GET", self.repo(p) + "/issues/" + safe_number(i) + "/comments", params={"per_page":40,"order":"desc"})
+
+    def comment(self, p, i, text):
+        if not self.mock:
+            self.repo(p)  # validate the explicit target repository
+            self.run(["issue", "comment", safe_number(i), "-R", p, "--body-file", "-", "--json"],
+                     "issue comment", text.encode("utf-8"))
+        self.db.log(p, i, text)
+
+    def create_pr(self, p, i, branch, body):
+        if self.mock:
+            return {"number":128,"html_url":"mock://pull/128"}
+        i = safe_number(i)
+        # The typed pr create command lacks the native Issue association/auto-close flags in v0.12.0.
+        return self.call("POST", self.repo(p) + "/pulls", {"title":f"fix: issue #{i}","head":branch,"base":env("BASE_BRANCH","main"),"body":body,"draft":True,"inner_issue_nums":i,"close_related_issue":True})
+
+    def merged(self, p, pr):
+        return self.mock or self.call("GET", self.repo(p) + "/pulls/" + safe_number(pr)).get("state") == "merged"
 
 def run_git(cwd,*args,auth=False,**kwargs):
     e=dict(os.environ)

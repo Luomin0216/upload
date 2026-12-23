@@ -1,6 +1,6 @@
 # GitCode Issue Agent MVP（Ubuntu + Docker + OpenAI-compatible API）
 
-本包是可运行的源码骨架：本地 Mock 流程无需模型、仓库、Docker；真实模式使用 GitCode REST API、Git CLI、OpenHands SDK 与每次任务单独创建的 Docker 容器。**当前不需要部署 OpenHands UI、Automation Server、Redis 或 PostgreSQL。** Gateway 在宿主机上运行，以可信服务身份管理 Docker，不向沙箱挂载 Docker socket，也不将 GitCode Token 传给沙箱。
+本包是可运行的源码骨架：本地 Mock 流程无需模型、仓库、Docker；真实模式使用 GitCode CLI、Git CLI、OpenHands SDK 与每次任务单独创建的 Docker 容器。**当前不需要部署 OpenHands UI、Automation Server、Redis 或 PostgreSQL。** Gateway 在宿主机上运行，以可信服务身份管理 Docker，不向沙箱挂载 Docker socket，也不将 GitCode Token 传给沙箱。
 
 ## 架构与边界
 
@@ -63,7 +63,17 @@ DATA_DIR=./data-real
 ```
 建议完成镜像构建及模型配置后，先单独执行 `.venv/bin/python smoke_agent.py`，该测试不调用 GitCode，在独立 Docker 容器中修复模拟缺陷并在新的无网络沙箱内验证补丁。
 
-LLM_MODEL 使用 LiteLLM provider/model 形式，模型必须支持可靠的工具调用。若模型 API 只支持文本对话，OpenHands Agent 无法正常执行。实际 Git HTTPS 认证格式请由你的 GitCode 项目账号验证，本实现基于用户名+PAT Basic HTTP header，API token 按官方 access_token query 传入。固定 GitCode 官方 API 和 gitcode.com clone URL，避免采用 Hook 里可被注入的 URL。
+LLM_MODEL 使用 LiteLLM provider/model 形式，模型必须支持可靠的工具调用。若模型 API 只支持文本对话，OpenHands Agent 无法正常执行。实际 Git HTTPS 认证格式请由你的 GitCode 项目账号验证，本实现基于用户名+PAT Basic HTTP header。GitCode 业务操作在可信网关中通过 CLI 执行，不再用 Python HTTP 客户端直接请求平台。CLI 仅获得机器人 PAT、在干净的临时配置目录执行、无交互且禁用更新检查；不会修改 Agent 沙箱。读取 Issue/评论/PR 状态和创建带 Issue 关联的草稿 PR 使用 CLI 的 `gitcode api`（保留原始 JSON 和关联参数），评论使用 `gitcode issue comment`。CLI 底层仍依赖平台接口权限，不能绕过 403。
+
+### 安装 GitCode CLI 并只读联调
+
+```sh
+.venv/bin/pip install gitcode-cli==0.12.0
+.venv/bin/gitcode version
+.venv/bin/python smoke_gitcode.py --issue 1
+```
+
+将 Issue 编号换成实际值；脚本自动从 .env 读取机器人 Token，依次检查账号、仓库、Issue 和评论。无需执行 CLI 登录。该 CLI 为开源社区项目 https://gitcode.com/gitcode-cli/cli ，非平台官方发布的客户端。可设置 `GITCODE_CLI` 指向已安装的同版本可执行文件。
 
 真实数据必须分离于 Mock 数据。重启 ./start.sh，确认 curl http://127.0.0.1:8000/health 返回 real。
 

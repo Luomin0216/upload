@@ -1,4 +1,4 @@
-"""Validate GitCode API and optionally send a locally signed test Issue event.
+"""Validate GitCode CLI and optionally send a locally signed test Issue event.
 
 The --trigger option invokes the actual configured Agent and writes a comment
 to the chosen consultation Issue. It does not open a PR or approve a fix.
@@ -30,9 +30,17 @@ def main():
     iid = safe_number(args.issue)
     db = DB(Path(env("DATA_DIR", "./data")) / "state.db")
     api = GitCode(db, False)
+    print("GitCode CLI:", api.executable())
+    identity = api.whoami()
+    actor_login = identity.get("login")
+    print("Token account:", actor_login)
+    if actor_login != env("BOT_LOGIN"):
+        raise SystemExit("Token account does not match BOT_LOGIN")
+    api.repo_info(project)
+    print("GitCode repository read OK")
     issue = api.issue(project, iid)
     comments = api.comments(project, iid)
-    print(f"GitCode read OK: {project} issue #{iid}; state={issue.get('state')}; comments returned={len(comments)}")
+    print(f"GitCode CLI read OK: {project} issue #{iid}; state={issue.get('state')}; comments returned={len(comments)}")
     actor = (issue.get("user") or {}).get("login")
     print(f"Issue author: {actor}")
     if not args.trigger:
