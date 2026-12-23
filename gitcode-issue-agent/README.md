@@ -61,6 +61,8 @@ LLM_API_KEY=your-api-key
 LLM_MODEL=openai/your-factual-model-id
 DATA_DIR=./data-real
 ```
+建议完成镜像构建及模型配置后，先单独执行 `.venv/bin/python smoke_agent.py`，该测试不调用 GitCode，在独立 Docker 容器中修复模拟缺陷并在新的无网络沙箱内验证补丁。
+
 LLM_MODEL 使用 LiteLLM provider/model 形式，模型必须支持可靠的工具调用。若模型 API 只支持文本对话，OpenHands Agent 无法正常执行。实际 Git HTTPS 认证格式请由你的 GitCode 项目账号验证，本实现基于用户名+PAT Basic HTTP header，API token 按官方 access_token query 传入。固定 GitCode 官方 API 和 gitcode.com clone URL，避免采用 Hook 里可被注入的 URL。
 
 真实数据必须分离于 Mock 数据。重启 ./start.sh，确认 curl http://127.0.0.1:8000/health 返回 real。

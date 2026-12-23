@@ -32,7 +32,8 @@ def main():
     request = json.loads(Path("/input/request.json").read_text())
     llm = LLM(model=os.environ["LLM_MODEL"], api_key=os.environ["LLM_API_KEY"],
               base_url=os.environ["LLM_BASE_URL"])
-    agent = Agent(llm=llm, tools=[
+    # Our explicit FinishTool carries the result schema: do not auto-add another finish.
+    agent = Agent(llm=llm, include_default_tools=[], tools=[
         Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name),
         Tool(name=TaskTrackerTool.name),
         Tool(name="FinishTool", params={"response_schema": Result}),
