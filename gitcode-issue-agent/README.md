@@ -253,3 +253,7 @@ printf 'FROM gitcode-issue-agent-runner:local\nCOPY runner.py /opt/runner.py\n' 
 - 选择 Issue 追问或制定修复方案时填写已有 Issue 编号。也可从任务列表接续 Hook 触发的任务。工作台补充内容进入模型上下文，机器人回复会写回 GitCode，请勿输入私密信息。审批时核对方案和方案 ID，确认后允许创建分支和草稿 PR。PR 差异、CI 和合入在 GitCode 查看与操作。
 - 执行记录仅保留预定义的阶段名和时间，页面约每 3.5 秒刷新。Agent、Skills 和项目空间为只读配置页。修改由服务器管理员通过 .env 与 skills.json 执行。尚未提供通用多 Agent 管理、跨项目切换或工作台内独立代码写入。
 - 因失败中断时先核对 agent.log 和远端分支、PR 状态，避免重复推送。服务以单进程方式运行，SQLite 和日志目录须限制宿主机访问权限。
+
+### 可选的公网 HTTPS 访问
+
+本节替代上面的 SSH 转发步骤。服务器端先启用单操作员工作台，保持 Uvicorn 绑定 127.0.0.1:8005，已有 Caddy 的 HTTP 80 站点需从 /usr/share/caddy 提供静态文件。安装 Certbot 5.4+，放行公网 TCP 80 用于 HTTP-01 及 TCP 8443 用于工作台。运行 sudo bash public_workbench.sh 公网IPv4地址，按提示接受证书服务条款。脚本使用独立的 forge-public.service，显式代理工作台路径并规范化上游请求头，不更改原有 Caddyfile。仅在同一台主机上使用。确认运行结束打印 Ready 后，通过 https://公网IPv4地址:8443/workbench 访问。工作台密钥即绑定操作员凭据，不能作为多人共享登录。建议限制 8443 访问源。续期依赖 HTTP 80 持续可用，检查 systemctl status forge-renew.timer 和证书有效期。关闭公网入口用 sudo systemctl disable --now forge-public.service forge-renew.timer，并撤销 8443 放行。现有 Certbot 全局续期服务可能继续续签该证书。
