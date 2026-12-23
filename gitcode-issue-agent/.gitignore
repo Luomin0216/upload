@@ -3,3 +3,9 @@
 data/
 __pycache__/
 data-*/
+*.log
+*.py[cod]
+.pytest_cache/
+.coverage
+.env.*
+!.env.example

@@ -1,6 +1,4 @@
-.env
-.venv
-data
-.git
-__pycache__
-tests
+*
+!sandbox/
+sandbox/*
+!sandbox/runner.py

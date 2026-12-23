@@ -12,6 +12,6 @@ fi
 mkdir -p data
 chmod 700 data
 if [[ "${1:-}" == "--with-agent" ]]; then
-  docker build -f runner.Dockerfile -t gitcode-issue-agent-runner:local .
+  docker build -f deploy/runner.Dockerfile -t gitcode-issue-agent-runner:local .
 fi
 echo "Ready. Start: ./start.sh"
